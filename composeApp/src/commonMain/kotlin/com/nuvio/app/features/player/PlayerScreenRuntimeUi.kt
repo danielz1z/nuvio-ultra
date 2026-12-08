@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
@@ -59,6 +60,7 @@ import com.nuvio.app.features.servers.ServerStreams
 import com.nuvio.app.features.streams.streamAddonInstanceId
 import com.nuvio.app.features.usenet.UsenetPlayback
 import com.nuvio.app.isIos
+import com.nuvio.app.isWindows
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -468,7 +470,7 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
             playerSettingsUiState.introSubmitEnabled &&
             playerSettingsUiState.introDbApiKey.isNotBlank() &&
             !activeSubmitIntroImdbId().isNullOrBlank(),
-        showVideoSettings = isIos,
+        showVideoSettings = isIos || isWindows,
         showSources = activeVideoId != null,
         showEpisodes = isSeries,
         showExternalPlayer = args.onOpenInExternalPlayer != null,
@@ -643,6 +645,39 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
         if (renderPlayerSurface) {
             val surfaceSource = currentPlayerSurfaceSource
             val sourceAvailable = surfaceSource != null
+            val desktopAnimeContext = remember(
+                parentMetaId,
+                parentMetaType,
+                activeVideoId,
+                activeTorrentFilename,
+                activeStreamFilename,
+                activeStreamTitle,
+                activeStreamSubtitle,
+                title,
+                playerMeta?.genres,
+                playerMeta?.country,
+            ) {
+                DesktopAnimePlaybackContext(
+                    parentMetaId = parentMetaId,
+                    parentMetaType = parentMetaType,
+                    videoId = activeVideoId,
+                    streamFilename = activeTorrentFilename ?: activeStreamFilename,
+                    streamName = activeStreamTitle,
+                    streamDescription = activeStreamSubtitle,
+                    contentTitle = title,
+                    genres = playerMeta?.genres.orEmpty(),
+                    country = playerMeta?.country,
+                    onRequestStatePreservingReload = { onBeforeReload ->
+                        flushWatchProgress()
+                        if (initialSeekApplied) {
+                            activeInitialPositionMs = playbackSnapshot.positionMs.coerceAtLeast(0L)
+                            activeInitialProgressFraction = null
+                        }
+                        onBeforeReload()
+                    },
+                )
+            }
+            CompositionLocalProvider(LocalDesktopAnimeContext provides desktopAnimeContext) {
             PlatformPlayerSurface(
                 sourceUrl = surfaceSource?.sourceUrl.orEmpty(),
                 sourceAvailable = sourceAvailable,
@@ -710,6 +745,7 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
                     }
                 },
             )
+            }
         }
 
         AnimatedVisibility(

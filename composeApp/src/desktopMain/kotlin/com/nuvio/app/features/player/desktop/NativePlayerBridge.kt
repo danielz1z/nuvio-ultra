@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal interface NativePlayerEventSink {
     fun onPlayerEvent(type: String, value: Double)
     fun onPlayerLog(prefix: String, level: Int, text: String)
+    fun onPlayerStringEvent(type: String, payload: String) {}
 }
 
 internal object NativePlayerBridge {
@@ -148,6 +149,29 @@ internal object NativePlayerBridge {
     external fun warmupWebView2(controlsPageUrl: String): Boolean
     external fun shutdownWebView2Warmup()
     external fun setWindowsDisplaySleepInhibited(inhibited: Boolean): Boolean
+
+    // Windows-only AnimeJaNai Ultra JNI extensions (leaves cross-platform create() signature untouched).
+    external fun setThreadSessionVideoConfig(configJson: String?)
+    external fun queryPreferredNvidiaGpuName(): String
+    external fun queryDisplayRefreshHz(windowHwnd: Long): Int
+    external fun switchAnimeJaNaiSlot(handle: Long, slot: Int, allowHdrOverride: Boolean)
+    external fun rebuildAnimeJaNaiFilter(handle: Long, slot: Int)
+    external fun setAnimeJaNaiVisualOptions(
+        handle: Long,
+        deband: Boolean,
+        staticGrain: Boolean,
+        chromaCleanup: Boolean,
+        shaderStyle: String,
+        colorLook: String,
+        oledSdrMode: String,
+        targetPeakNits: Int,
+        toneMapper: String,
+        clearPureReference: Boolean,
+    )
+    external fun setAnimeJaNaiStatsHudVisible(handle: Long, visible: Boolean)
+    external fun setAnimeJaNaiDrawerOpen(handle: Long, open: Boolean)
+    external fun setAnimeJaNaiPipBypass(handle: Long, inPip: Boolean)
+    external fun pushAnimeJaNaiStateToWeb(handle: Long, stateJson: String)
 
     val controlsPageUrl: String by lazy {
         ensureLoaded()
@@ -328,6 +352,8 @@ internal object NativePlayerBridge {
             "controls.js" to readResourceBytes("/player-ui/controls.js"),
             "party.css" to readResourceBytes("/player-ui/party.css"),
             "party.js" to readResourceBytes("/player-ui/party.js"),
+            "animejanai.css" to readResourceBytes("/player-ui/animejanai.css"),
+            "animejanai.js" to readResourceBytes("/player-ui/animejanai.js"),
             "loading-indicator.js" to readResourceBytes("/player-ui/loading-indicator.js"),
             "fonts/jetbrains_sans_regular.ttf" to readResourceBytes(
                 "/composeResources/nuvio.composeapp.generated.resources/font/jetbrains_sans_regular.ttf",

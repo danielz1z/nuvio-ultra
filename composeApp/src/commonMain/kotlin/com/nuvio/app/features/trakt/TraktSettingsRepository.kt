@@ -61,6 +61,7 @@ data class TraktSettingsUiState(
     val moreLikeThisSource: MoreLikeThisSourcePreference = DEFAULT_MORE_LIKE_THIS_SOURCE,
     val simklAnimeIdPreference: SimklAnimeIdPreference = DEFAULT_SIMKL_ANIME_ID_PREFERENCE,
     val ratingSource: TrackingProviderId? = null,
+    val customClientId: String = "",
 )
 
 @Serializable
@@ -71,6 +72,7 @@ private data class StoredTraktSettings(
     val moreLikeThisSource: String? = null,
     val simklAnimeIdPreference: String? = null,
     val ratingSource: String? = null,
+    val customClientId: String = "",
 )
 
 object TraktSettingsRepository {
@@ -154,6 +156,27 @@ object TraktSettingsRepository {
         persist()
     }
 
+    fun setCustomClientId(clientId: String) {
+        ensureLoaded()
+        val normalized = clientId.trim()
+        if (_uiState.value.customClientId == normalized) return
+        _uiState.value = _uiState.value.copy(customClientId = normalized)
+        persist()
+        TraktAuthRepository.refreshCredentialsState()
+    }
+
+    fun effectiveClientId(): String {
+        ensureLoaded()
+        return _uiState.value.customClientId.trim().ifBlank { TraktConfig.CLIENT_ID.trim() }
+    }
+
+    fun isUsingCustomClientId(): Boolean {
+        ensureLoaded()
+        return _uiState.value.customClientId.isNotBlank()
+    }
+
+    fun hasBuiltInClientId(): Boolean = TraktConfig.CLIENT_ID.isNotBlank()
+
     private fun loadFromDisk() {
         hasLoaded = true
 
@@ -175,6 +198,7 @@ object TraktSettingsRepository {
                 moreLikeThisSource = MoreLikeThisSourcePreference.fromStorage(stored.moreLikeThisSource),
                 simklAnimeIdPreference = SimklAnimeIdPreference.fromStorage(stored.simklAnimeIdPreference),
                 ratingSource = TrackingProviderId.fromStorage(stored.ratingSource),
+                customClientId = stored.customClientId.trim(),
             )
         } else {
             TraktSettingsUiState()
@@ -191,6 +215,7 @@ object TraktSettingsRepository {
                     moreLikeThisSource = state.moreLikeThisSource.name,
                     simklAnimeIdPreference = state.simklAnimeIdPreference.name,
                     ratingSource = state.ratingSource?.storageId,
+                    customClientId = state.customClientId.trim(),
                 ),
             ),
         )

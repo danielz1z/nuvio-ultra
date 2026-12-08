@@ -22,7 +22,7 @@ internal object WindowsAppShortcutIconUpdater {
         runCatching {
             val resource = "icons/app-icon-${icon.key}-transparent.ico"
             val localAppData = knownFolder("LocalApplicationData") ?: return@runCatching
-            val iconDirectory = localAppData.resolve("Nuvio/icons")
+            val iconDirectory = localAppData.resolve("NuvioUltra/icons")
             Files.createDirectories(iconDirectory)
             val iconFile = iconDirectory.resolve("app-icon-${icon.key}-transparent.ico")
             Thread.currentThread().contextClassLoader.getResourceAsStream(resource)?.use { input ->
@@ -49,18 +49,18 @@ internal object WindowsAppShortcutIconUpdater {
         val commonDesktop = knownFolder("CommonDesktopDirectory")
         val commonPrograms = knownFolder("CommonPrograms")
 
-        desktop?.let { yield(it.resolve("Nuvio.lnk")) }
+        desktop?.let { yield(it.resolve("Nuvio Ultra.lnk")) }
         programs?.let {
-            yield(it.resolve("Nuvio.lnk"))
-            yield(it.resolve("Nuvio/Nuvio.lnk"))
+            yield(it.resolve("Nuvio Ultra.lnk"))
+            yield(it.resolve("Nuvio Ultra/Nuvio Ultra.lnk"))
         }
         applicationData?.let {
-            yield(it.resolve("Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar/Nuvio.lnk"))
+            yield(it.resolve("Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar/Nuvio Ultra.lnk"))
         }
-        commonDesktop?.let { yield(it.resolve("Nuvio.lnk")) }
+        commonDesktop?.let { yield(it.resolve("Nuvio Ultra.lnk")) }
         commonPrograms?.let {
-            yield(it.resolve("Nuvio/Nuvio.lnk"))
-            yield(it.resolve("Nuvio.lnk"))
+            yield(it.resolve("Nuvio Ultra/Nuvio Ultra.lnk"))
+            yield(it.resolve("Nuvio Ultra.lnk"))
         }
     }
 
@@ -86,8 +86,10 @@ internal object WindowsAppShortcutIconUpdater {
                 "${dollar}shortcuts = @(${paths})",
                 "${dollar}shortcuts | ForEach-Object {",
                 "    ${dollar}shortcut = ${dollar}shell.CreateShortcut(${dollar}_)",
-                "    ${dollar}shortcut.IconLocation = ${dollar}icon + ',0'",
-                "    ${dollar}shortcut.Save()",
+                "    if (${dollar}shortcut.TargetPath -and (${dollar}shortcut.TargetPath -like '*Nuvio Ultra*')) {",
+                "        ${dollar}shortcut.IconLocation = ${dollar}icon + ',0'",
+                "        ${dollar}shortcut.Save()",
+                "    }",
                 "}",
             ).joinToString("\n")
             val scriptFile = Files.createTempFile("nuvio-icon-update-", ".ps1")
@@ -107,8 +109,10 @@ internal object WindowsAppShortcutIconUpdater {
         val script = listOf(
             "${dollar}shell = New-Object -ComObject WScript.Shell",
             "${dollar}shortcut = ${dollar}shell.CreateShortcut('${shortcutArg}')",
-            "${dollar}shortcut.IconLocation = '${iconArg}'",
-            "${dollar}shortcut.Save()",
+            "if (${dollar}shortcut.TargetPath -and (${dollar}shortcut.TargetPath -like '*Nuvio Ultra*')) {",
+            "    ${dollar}shortcut.IconLocation = '${iconArg}'",
+            "    ${dollar}shortcut.Save()",
+            "}",
         ).joinToString("\n")
         runCatching { runPowerShell(ProcessBuilder("powershell.exe", "-WindowStyle", "Hidden", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script).start()) }
     }

@@ -26,6 +26,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -72,6 +73,7 @@ import com.nuvio.app.features.trakt.TraktAuthRepository
 import com.nuvio.app.features.trakt.TraktAuthUiState
 import com.nuvio.app.features.trakt.TraktBrandAsset
 import com.nuvio.app.features.trakt.TraktConnectionMode
+import com.nuvio.app.features.trakt.TraktSettingsRepository
 import com.nuvio.app.features.trakt.traktBrandPainter
 import com.nuvio.app.features.watchprogress.WatchProgressSourceCoordinator
 import kotlinx.coroutines.launch
@@ -214,6 +216,9 @@ private fun TraktProviderCard(
     modifier: Modifier,
 ) {
     val usesDeviceCodeFlow = uiState.usesDeviceCodeFlow
+    val traktSettings by TraktSettingsRepository.uiState.collectAsStateWithLifecycle()
+    var showCustomClientIdDialog by rememberSaveable { mutableStateOf(false) }
+
     TrackingProviderCard(
         brand = TrackingBrand.TRAKT,
         mode = uiState.mode.toTrackingConnectionCardMode(),
@@ -256,6 +261,16 @@ private fun TraktProviderCard(
             uiState.mode == TraktConnectionMode.CONNECTED
         },
         errorMessage = uiState.errorMessage,
+        customActionLabel = if (usesDeviceCodeFlow) {
+            if (traktSettings.customClientId.isNotBlank()) "Custom App ID (Set)" else "Custom App ID"
+        } else {
+            null
+        },
+        onCustomAction = if (usesDeviceCodeFlow) {
+            { showCustomClientIdDialog = true }
+        } else {
+            null
+        },
         onConnectRequested = TraktAuthRepository::onConnectRequested,
         onResumeAuthorization = {
             TraktAuthRepository.pendingAuthorizationUrl()
@@ -265,6 +280,73 @@ private fun TraktProviderCard(
         onDisconnect = TraktAuthRepository::onDisconnectRequested,
         modifier = modifier,
     )
+
+    if (showCustomClientIdDialog) {
+        val uriHandler = LocalUriHandler.current
+        var draftClientId by remember(traktSettings.customClientId) {
+            mutableStateOf(traktSettings.customClientId)
+        }
+        val hasBuiltIn = TraktSettingsRepository.hasBuiltInClientId()
+        DialogSurface(
+            onDismissRequest = { showCustomClientIdDialog = false },
+            title = "Trakt Client ID",
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = if (hasBuiltIn) {
+                        "Optional: override the built-in Trakt app ID with your own Client ID from developer.trakt.tv/apps. Nuvio signs in with a device code, so no client secret is needed. Leave blank to use the built-in app ID."
+                    } else {
+                        "Create a free Trakt app at developer.trakt.tv/apps and paste its Client ID below. Nuvio signs in with a device code, so no client secret is needed and the redirect URI is never used."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = {
+                        runCatching { uriHandler.openUri("https://developer.trakt.tv/apps/new") }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Open developer.trakt.tv/apps/new")
+                }
+                OutlinedTextField(
+                    value = draftClientId,
+                    onValueChange = { draftClientId = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Trakt Client ID") },
+                    placeholder = { Text("Paste Client ID...") },
+                )
+            }
+            DialogButtons {
+                if (traktSettings.customClientId.isNotBlank()) {
+                    DialogButton(
+                        text = "Clear",
+                        style = DialogButtonStyle.Secondary,
+                        onClick = {
+                            TraktSettingsRepository.setCustomClientId("")
+                            showCustomClientIdDialog = false
+                        },
+                    )
+                }
+                DialogButton(
+                    text = stringResource(Res.string.action_cancel),
+                    style = DialogButtonStyle.Secondary,
+                    onClick = { showCustomClientIdDialog = false },
+                )
+                DialogButton(
+                    text = "Save",
+                    onClick = {
+                        TraktSettingsRepository.setCustomClientId(draftClientId)
+                        showCustomClientIdDialog = false
+                    },
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -361,6 +443,8 @@ internal fun TrackingProviderCard(
     errorMessage: String? = null,
     websiteLabel: String? = null,
     websiteUrl: String? = null,
+    customActionLabel: String? = null,
+    onCustomAction: (() -> Unit)? = null,
     onConnectRequested: suspend () -> String?,
     onResumeAuthorization: suspend () -> String?,
     onCancelAuthorization: () -> Unit,
@@ -516,10 +600,12 @@ internal fun TrackingProviderCard(
             val hasDisconnectAction = mode == TrackingConnectionCardMode.CONNECTED
             val hasInfoAction = mode == TrackingConnectionCardMode.CONNECTED &&
                 infoLabel != null && onInfoRequested != null
+            val hasCustomAction = !customActionLabel.isNullOrBlank() && onCustomAction != null
             val footerActionCount = listOf(
                 hasWebsiteAction,
                 hasDisconnectAction,
                 hasInfoAction,
+                hasCustomAction,
             ).count { it }
             if (footerActionCount > 0) {
                 Row(
@@ -570,6 +656,21 @@ internal fun TrackingProviderCard(
                         ) {
                             Text(
                                 text = infoLabel.orEmpty(),
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (hasCustomAction) {
+                        TextButton(
+                            onClick = { onCustomAction?.invoke() },
+                            modifier = if (footerActionCount > 1) Modifier.weight(1.2f) else Modifier,
+                            contentPadding = PaddingValues(horizontal = 2.dp, vertical = 0.dp),
+                            colors = ButtonDefaults.textButtonColors(contentColor = Color.White.copy(alpha = 0.84f)),
+                        ) {
+                            Text(
+                                text = customActionLabel.orEmpty(),
                                 style = MaterialTheme.typography.labelMedium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,

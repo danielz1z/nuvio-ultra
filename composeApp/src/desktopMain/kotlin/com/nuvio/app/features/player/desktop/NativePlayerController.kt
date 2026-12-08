@@ -127,9 +127,19 @@ internal class NativePlayerController(
     private var pendingSubtitleDelayMs: Int? = null
     private var pendingSubtitleStyle: SubtitleStyleState? = null
     private var pendingUseLibass: Boolean = false
+    @Volatile
+    private var activeExternalSubtitleUri: String? = null
+    @Volatile
+    private var pendingAnimeStateJson: String? = null
+    @Volatile
+    private var pendingMidPlaybackRestore: MidPlaybackRestoreState? = null
+    @Volatile
+    var isSwitchingPipeline: Boolean = false
+        private set
     private var lastSentControlsStructureKey: NativeControlsStructureKey? = null
     private var onAction: (PlayerControlsAction) -> Boolean = { false }
     private var onEvent: (String, Double) -> Boolean = { _, _ -> false }
+    private var onStringEvent: (String, String) -> Unit = { _, _ -> }
     private var onScrubChange: (Long) -> Boolean = { false }
     private var onScrubFinished: (Long) -> Boolean = { false }
     private fun eventSinkFor(source: PendingSource): NativePlayerEventSink {
@@ -161,6 +171,14 @@ internal class NativePlayerController(
                 mpvDiagnosticLogLine(prefix, level, text)?.let { line -> log.w { line } }
                 errorLog.onLog(prefix, level, text)
             }
+
+            override fun onPlayerStringEvent(type: String, payload: String) {
+                SwingUtilities.invokeLater {
+                    if (!releaseRequested) {
+                        onStringEvent(type, payload)
+                    }
+                }
+            }
         }
     }
 
@@ -174,6 +192,7 @@ internal class NativePlayerController(
         decoderPriority: Int,
         nvidiaRtxSuperResolutionEnabled: Boolean,
         nvidiaRtxHdrEnabled: Boolean = false,
+        desktopVideoSessionConfigJson: String? = null,
         onError: (String?) -> Unit,
     ) {
         val requestedHeaders = DesktopPlaybackUserAgent.withDefaultUserAgent(sourceHeaders)
@@ -197,6 +216,7 @@ internal class NativePlayerController(
                 decoderPriority = decoderPriority,
                 nvidiaRtxSuperResolutionEnabled = nvidiaRtxSuperResolutionEnabled,
                 nvidiaRtxHdrEnabled = nvidiaRtxHdrEnabled,
+                desktopVideoSessionConfigJson = desktopVideoSessionConfigJson,
                 onError = onError,
             )
         )
@@ -398,19 +418,32 @@ internal class NativePlayerController(
         val createWorker = Thread({
             try {
                 runCatching {
-                    nativeCreate(
-                        hostViewPtr,
-                        resolvedSource,
-                        pending.headerLines.toTypedArray(),
-                        pending.lavfOptions,
-                        pending.playWhenReady,
-                        pending.initialPositionMs,
-                        NativePlayerBridge.controlsPageUrl,
-                        pending.decoderPriority,
-                        pending.nvidiaRtxSuperResolutionEnabled,
-                        pending.nvidiaRtxHdrEnabled,
-                        eventSinkFor(pending),
-                    ).also { if (it == 0L) error("Native player did not return a handle.") }
+                    val isWindows = DesktopHostOs.current == DesktopHostOs.WINDOWS
+                    if (isWindows) {
+                        runCatching {
+                            NativePlayerBridge.ensureLoaded()
+                            NativePlayerBridge.setThreadSessionVideoConfig(pending.desktopVideoSessionConfigJson)
+                        }
+                    }
+                    try {
+                        nativeCreate(
+                            hostViewPtr,
+                            resolvedSource,
+                            pending.headerLines.toTypedArray(),
+                            pending.lavfOptions,
+                            pending.playWhenReady,
+                            pending.initialPositionMs,
+                            NativePlayerBridge.controlsPageUrl,
+                            pending.decoderPriority,
+                            pending.nvidiaRtxSuperResolutionEnabled,
+                            pending.nvidiaRtxHdrEnabled,
+                            eventSinkFor(pending),
+                        ).also { if (it == 0L) error("Native player did not return a handle.") }
+                    } finally {
+                        if (isWindows) {
+                            runCatching { NativePlayerBridge.setThreadSessionVideoConfig(null) }
+                        }
+                    }
                 }.onSuccess { created ->
                     val accepted = synchronized(lifecycleLock) {
                         if (!releaseRequested && terminalReleaseFailure == null && pendingSource === pending) {
@@ -450,6 +483,13 @@ internal class NativePlayerController(
                             setNowPlayingMetadata(currentNowPlayingTitle, currentNowPlayingSubtitle, currentArtworkUrl)
                         }
                         applyPendingSubtitleSettings()
+                        pendingAnimeStateJson?.let { stateJson ->
+                            if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
+                                runCatching { NativePlayerBridge.pushAnimeJaNaiStateToWeb(created, stateJson) }
+                            }
+                        }
+                        applyPendingMidPlaybackRestore(created)
+                        isSwitchingPipeline = false
                     }
                 }.onFailure { error ->
                     log.w(error) { "attach failed source=${pending.sourceUrl.toPlaybackLogKey()}" }
@@ -630,10 +670,170 @@ internal class NativePlayerController(
         applyResizeMode()
     }
 
+    fun setStringEventCallback(callback: (String, String) -> Unit) {
+        this.onStringEvent = callback
+    }
+
+    fun switchAnimeJaNaiSlot(slot: Int, allowHdrOverride: Boolean = false) {
+        if (DesktopHostOs.current != DesktopHostOs.WINDOWS) return
+        handle.takeIf { it != 0L }?.let { current ->
+            runCatching { NativePlayerBridge.switchAnimeJaNaiSlot(current, slot, allowHdrOverride) }
+        }
+    }
+
+    fun rebuildAnimeJaNaiFilter(slot: Int) {
+        if (DesktopHostOs.current != DesktopHostOs.WINDOWS) return
+        handle.takeIf { it != 0L }?.let { current ->
+            runCatching { NativePlayerBridge.rebuildAnimeJaNaiFilter(current, slot) }
+        }
+    }
+
+    fun setAnimeJaNaiVisualOptions(
+        deband: Boolean,
+        staticGrain: Boolean,
+        chromaCleanup: Boolean,
+        shaderStyle: String,
+        colorLook: String,
+        oledSdrMode: String,
+        targetPeakNits: Int,
+        toneMapper: String,
+        clearPureReference: Boolean,
+    ) {
+        if (DesktopHostOs.current != DesktopHostOs.WINDOWS) return
+        handle.takeIf { it != 0L }?.let { current ->
+            runCatching {
+                NativePlayerBridge.setAnimeJaNaiVisualOptions(
+                    current,
+                    deband,
+                    staticGrain,
+                    chromaCleanup,
+                    shaderStyle,
+                    colorLook,
+                    oledSdrMode,
+                    targetPeakNits,
+                    toneMapper,
+                    clearPureReference,
+                )
+            }
+        }
+    }
+
+    fun setAnimeJaNaiStatsHudVisible(visible: Boolean) {
+        if (DesktopHostOs.current != DesktopHostOs.WINDOWS) return
+        handle.takeIf { it != 0L }?.let { current ->
+            runCatching { NativePlayerBridge.setAnimeJaNaiStatsHudVisible(current, visible) }
+        }
+    }
+
+    fun pushAnimeJaNaiStateToWeb(stateJson: String) {
+        pendingAnimeStateJson = stateJson
+        if (DesktopHostOs.current != DesktopHostOs.WINDOWS) return
+        handle.takeIf { it != 0L }?.let { current ->
+            runCatching { NativePlayerBridge.pushAnimeJaNaiStateToWeb(current, stateJson) }
+        }
+    }
+
+    data class MidPlaybackRestoreState(
+        val positionMs: Long,
+        val paused: Boolean,
+        val speed: Float,
+        val audioTrackId: Int?,
+        val subtitleTrackId: Int?,
+        val externalSubtitleUri: String?,
+        val inPip: Boolean,
+    )
+
+    fun prepareForMidPlaybackPipelineSwitch(): MidPlaybackRestoreState {
+        isSwitchingPipeline = true
+        val current = handle
+        if (current == 0L) {
+            return MidPlaybackRestoreState(0L, false, 1f, null, null, activeExternalSubtitleUri, DesktopPlayerPictureInPicture.isEnabled).also {
+                pendingMidPlaybackRestore = it
+            }
+        }
+        val pos = runCatching { NativePlayerBridge.positionMs(current) }.getOrDefault(0L).coerceAtLeast(0L)
+        val paused = runCatching { NativePlayerBridge.isPaused(current) }.getOrDefault(false)
+        val speed = runCatching { NativePlayerBridge.speed(current) }.getOrDefault(1f)
+        val aid = runCatching { NativePlayerBridge.stringProperty(current, "aid").toIntOrNull() }.getOrNull()
+        val sid = runCatching {
+            val raw = NativePlayerBridge.stringProperty(current, "sid").trim()
+            if (raw.equals("no", ignoreCase = true)) -1 else raw.toIntOrNull()
+        }.getOrNull()
+        val inPip = DesktopPlayerPictureInPicture.isEnabled
+        val state = MidPlaybackRestoreState(
+            positionMs = pos,
+            paused = paused,
+            speed = speed,
+            audioTrackId = aid,
+            subtitleTrackId = if (activeExternalSubtitleUri != null) null else sid,
+            externalSubtitleUri = activeExternalSubtitleUri,
+            inPip = inPip,
+        )
+        pendingMidPlaybackRestore = state
+        return state
+    }
+
+    private fun applyPendingMidPlaybackRestore(created: Long) {
+        val restore = pendingMidPlaybackRestore ?: return
+        pendingMidPlaybackRestore = null
+        if (restore.speed != 1f) {
+            runCatching { NativePlayerBridge.setSpeed(created, restore.speed) }
+        }
+        if (restore.paused) {
+            runCatching { NativePlayerBridge.setPaused(created, true) }
+        }
+        // Delay track/external-sub restoration slightly until mpv finishes loading the container tracks.
+        Thread({
+            val deadline = System.currentTimeMillis() + 6_000L
+            while (System.currentTimeMillis() < deadline && handle == created && !releaseRequested) {
+                val trackCount = runCatching { NativePlayerBridge.stringProperty(created, "track-list/count").toIntOrNull() ?: 0 }.getOrDefault(0)
+                if (trackCount > 0) break
+                runCatching { Thread.sleep(100L) }
+            }
+            if (handle != created || releaseRequested) return@Thread
+            restore.audioTrackId?.let { aid ->
+                runCatching { NativePlayerBridge.selectAudioTrack(created, aid) }
+            }
+            val extUri = restore.externalSubtitleUri
+            if (!extUri.isNullOrBlank()) {
+                runCatching {
+                    NativePlayerBridge.clearExternalSubtitles(created)
+                    NativePlayerBridge.addSubtitleUrl(created, extUri)
+                }
+            } else {
+                restore.subtitleTrackId?.let { sid ->
+                    runCatching { NativePlayerBridge.selectSubtitleTrack(created, sid) }
+                }
+            }
+            applyPendingSubtitleSettings()
+            if (restore.inPip && DesktopPlayerPictureInPicture.isEnabled) {
+                SwingUtilities.invokeLater {
+                    DesktopPlayerPictureInPicture.pipWindow?.videoHolderPanel?.let { pipHost ->
+                        reparentSurface(pipHost)
+                        setPictureInPictureActive(true)
+                    }
+                }
+            }
+        }, "nuvio-pipeline-restore").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun queryMpvStringProperty(name: String): String =
+        handle.takeIf { it != 0L }?.let { current ->
+            runCatching { NativePlayerBridge.stringProperty(current, name) }.getOrDefault("")
+        }.orEmpty()
+
     @Synchronized
     fun setPictureInPictureActive(active: Boolean) {
         pictureInPictureActive = active
         applyResizeMode()
+        if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
+            handle.takeIf { it != 0L }?.let { current ->
+                runCatching { NativePlayerBridge.setAnimeJaNaiPipBypass(current, active) }
+            }
+        }
     }
 
     private fun applyResizeMode() {
@@ -1227,6 +1427,7 @@ internal class NativePlayerController(
 
     override fun setSubtitleUri(url: String) {
         log.d { "setSubtitleUri ${url.toPlaybackLogKey()} handle=$handle" }
+        activeExternalSubtitleUri = url.takeIf(String::isNotBlank)
         handle.takeIf { it != 0L }?.let { current ->
             NativePlayerBridge.clearExternalSubtitles(current)
             NativePlayerBridge.addSubtitleUrl(current, url)
@@ -1235,10 +1436,12 @@ internal class NativePlayerController(
 
     override fun clearExternalSubtitle() {
         log.d { "clearExternalSubtitle handle=$handle" }
+        activeExternalSubtitleUri = null
         handle.takeIf { it != 0L }?.let(NativePlayerBridge::clearExternalSubtitles)
     }
 
     override fun clearExternalSubtitleAndSelect(trackIndex: Int) {
+        activeExternalSubtitleUri = null
         val current = handle.takeIf { it != 0L } ?: return
         val trackId = if (trackIndex < 0) {
             -1
@@ -1435,6 +1638,7 @@ private data class PendingSource(
     val decoderPriority: Int,
     val nvidiaRtxSuperResolutionEnabled: Boolean,
     val nvidiaRtxHdrEnabled: Boolean,
+    val desktopVideoSessionConfigJson: String? = null,
     val onError: (String?) -> Unit,
 )
 

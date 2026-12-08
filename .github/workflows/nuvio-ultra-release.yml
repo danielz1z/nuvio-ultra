@@ -1,0 +1,305 @@
+name: Build Nuvio Ultra Windows Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Build artifacts only, create a draft release, or publish a GitHub release
+        required: true
+        type: choice
+        options:
+          - build-only
+          - draft
+          - publish
+        default: draft
+      tag_name:
+        description: Optional release tag (defaults to v<VERSION_NAME> from DesktopVersion.properties)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nuvio-ultra-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Windows x64 MSI
+    runs-on: windows-2022
+    env:
+      NUVIO_CLEAN_RELEASE_BUILD: "true"
+      WEBVIEW2_VERSION: 1.0.4078.44
+      TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+      SIMKL_CLIENT_ID: ${{ secrets.SIMKL_CLIENT_ID }}
+      MDBLIST_CLIENT_ID: ${{ secrets.MDBLIST_CLIENT_ID }}
+      TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Check out Nuvio Ultra source
+        uses: actions/checkout@v6
+
+      - name: Read desktop release version
+        shell: pwsh
+        run: |
+          $propsPath = "composeApp\Configuration\DesktopVersion.properties"
+          $versionLine = Get-Content $propsPath | Where-Object { $_ -match '^VERSION_NAME=' } | Select-Object -First 1
+          if (-not $versionLine) {
+            throw "VERSION_NAME not found in $propsPath"
+          }
+          $releaseVersion = ($versionLine -split '=', 2)[1].Trim()
+          $tagInput = "${{ inputs.tag_name }}".Trim()
+          $releaseTag = if ($tagInput) { $tagInput } else { "v$releaseVersion" }
+          "RELEASE_VERSION=$releaseVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_TAG=$releaseTag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Release version: $releaseVersion (tag: $releaseTag, mode: ${{ inputs.mode }})"
+
+      - name: Validate release configuration
+        shell: pwsh
+        run: |
+          if ("${{ inputs.mode }}" -ne "build-only" -and [string]::IsNullOrWhiteSpace($env:TRAKT_CLIENT_ID)) {
+            throw "TRAKT_CLIENT_ID repository secret must be configured before creating a draft or published release."
+          }
+          $hasTrakt = -not [string]::IsNullOrWhiteSpace($env:TRAKT_CLIENT_ID)
+          Write-Host "Clean release mode: $env:NUVIO_CLEAN_RELEASE_BUILD"
+          Write-Host "Built-in Trakt Client ID configured: $hasTrakt"
+
+      - name: Stage AnimeJaNai forked libmpv-2.dll
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File "scripts\windows\fetch-animejanai-runtime.ps1" `
+            -LibmpvOnly `
+            -RuntimeRoot "$env:RUNNER_TEMP\animejanai-stage"
+          $staged = "build\animejanai-libmpv\libmpv-2.dll"
+          if (-not (Test-Path $staged)) {
+            throw "Staged AnimeJaNai libmpv-2.dll missing at $staged"
+          }
+          $size = (Get-Item $staged).Length
+          if ($size -lt 10000000) {
+            throw "Staged libmpv-2.dll is unexpectedly small ($size bytes)"
+          }
+          Write-Host "Staged forked libmpv-2.dll ($size bytes)"
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Install WebView2 SDK
+        shell: pwsh
+        run: |
+          nuget install Microsoft.Web.WebView2 `
+            -Version $env:WEBVIEW2_VERSION `
+            -OutputDirectory "$env:RUNNER_TEMP\nuget" `
+            -DirectDownload `
+            -NonInteractive `
+            -NoCache
+
+          $webView2Root = Join-Path $env:RUNNER_TEMP "nuget\Microsoft.Web.WebView2.$env:WEBVIEW2_VERSION"
+          $loaderLibrary = Join-Path $webView2Root "build\native\x64\WebView2Loader.dll.lib"
+          if (-not (Test-Path $loaderLibrary)) {
+            throw "WebView2Loader.dll.lib was not found at $loaderLibrary"
+          }
+          "WEBVIEW2_ROOT=$webView2Root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run Nuvio Ultra desktop tests
+        shell: pwsh
+        run: |
+          & .\gradlew.bat `
+            :composeApp:desktopTest `
+            --tests "com.nuvio.app.features.player.desktop.animejanai.*" `
+            "-Pnuvio.cleanReleaseBuild=true" `
+            "-Pnuvio.webview2.dir=$env:WEBVIEW2_ROOT" `
+            --no-configuration-cache `
+            --no-daemon
+
+      - name: Build clean Windows x64 MSI
+        shell: pwsh
+        run: |
+          & .\gradlew.bat `
+            :composeApp:packageReleaseMsi `
+            "-Pnuvio.cleanReleaseBuild=true" `
+            "-Pnuvio.webview2.dir=$env:WEBVIEW2_ROOT" `
+            "-Pcompose.desktop.packaging.checkJdkVendor=false" `
+            --no-configuration-cache `
+            --no-daemon `
+            --stacktrace
+
+      - name: Verify MSI contents and credential hygiene
+        shell: pwsh
+        run: |
+          $msiName = "Nuvio-Ultra-Windows-x64-$env:RELEASE_VERSION.msi"
+          $msiRelativePath = "composeApp\build\compose\release-msis\$msiName"
+          if (-not (Test-Path $msiRelativePath)) {
+            throw "Expected MSI was not produced: $msiRelativePath"
+          }
+          $msiPath = (Resolve-Path $msiRelativePath).Path
+          $extractDir = Join-Path $env:RUNNER_TEMP "nuvio-ultra-msi-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $extractLog = Join-Path $env:RUNNER_TEMP "nuvio-ultra-msi-extract.log"
+          New-Item -ItemType Directory -Path $extractDir | Out-Null
+
+          $extractProcess = Start-Process `
+            -FilePath msiexec.exe `
+            -ArgumentList @("/a", "`"$msiPath`"", "/qn", "TARGETDIR=`"$extractDir`"", "/l*v", "`"$extractLog`"") `
+            -Wait `
+            -PassThru
+          if ($extractProcess.ExitCode -ne 0) {
+            Get-Content $extractLog -Tail 200
+            throw "MSI administrative extraction failed with exit code $($extractProcess.ExitCode)."
+          }
+
+          $appJar = Get-ChildItem $extractDir -Recurse -Filter "composeApp-desktop-*.jar" | Select-Object -First 1
+          if ($null -eq $appJar) {
+            throw "The extracted MSI does not contain the desktop application JAR."
+          }
+
+          $jarEntries = & jar tf $appJar.FullName
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not inspect the extracted desktop application JAR."
+          }
+          $requiredEntries = @(
+            "native/windows/player_bridge.dll",
+            "native/windows/libmpv-2.dll",
+            "native/windows/ajn-mvtools.dll",
+            "native/windows/WebView2Loader.dll",
+            "native/windows/vcruntime140.dll",
+            "native/windows/msvcp140.dll",
+            "native/windows/runtime-files.txt",
+            "native/windows/nuvio_engine.dll",
+            "player-ui/animejanai.js",
+            "player-ui/animejanai.css",
+            "animejanai-shaders/Nuvio_Darken_Clean_HQ.glsl",
+            "animejanai-shaders/Nuvio_StaticGrain_Output.glsl",
+            "animejanai-shaders/Nuvio_NLMeans_4K.glsl"
+          )
+          foreach ($entry in $requiredEntries) {
+            if ($jarEntries -notcontains $entry) {
+              throw "The extracted MSI application is missing $entry"
+            }
+          }
+
+          # Verify bundled libmpv-2.dll matches the staged AnimeJaNai fork byte-for-byte
+          $jarExtractDir = Join-Path $env:RUNNER_TEMP "nuvio-ultra-jar-check"
+          New-Item -ItemType Directory -Force -Path $jarExtractDir | Out-Null
+          Push-Location $jarExtractDir
+          & jar xf $appJar.FullName "native/windows/libmpv-2.dll"
+          Pop-Location
+          $bundledHash = (Get-FileHash (Join-Path $jarExtractDir "native\windows\libmpv-2.dll") -Algorithm SHA256).Hash.ToLowerInvariant()
+          $stagedHash = (Get-FileHash "build\animejanai-libmpv\libmpv-2.dll" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($bundledHash -ne $stagedHash) {
+            throw "Bundled libmpv-2.dll ($bundledHash) does not match staged AnimeJaNai fork ($stagedHash)!"
+          }
+          Write-Host "Verified bundled AnimeJaNai libmpv-2.dll SHA-256: $bundledHash"
+
+          $runtimeRelease = Get-ChildItem $extractDir -Recurse -Filter "release" |
+            Where-Object { $_.FullName -match "[\\/]runtime[\\/]release$" } |
+            Select-Object -First 1
+          if ($null -eq $runtimeRelease) {
+            throw "Bundled Java runtime release metadata is missing."
+          }
+          $releaseText = Get-Content $runtimeRelease.FullName -Raw
+          foreach ($mod in @("java.net.http", "jdk.crypto.ec")) {
+            if ($releaseText -notmatch [regex]::Escape($mod)) {
+              throw "Bundled JRE is missing required module $mod"
+            }
+          }
+
+          # Verify packaged runtime configuration hygiene without printing secrets
+          $appDir = $appJar.Directory.FullName
+          $checkDir = Join-Path $env:RUNNER_TEMP "nuvio-ultra-config-check"
+          New-Item -ItemType Directory -Force -Path $checkDir | Out-Null
+          $checkJavaLines = @(
+            'import com.nuvio.app.core.network.ServerConfiguration;',
+            'import com.nuvio.app.core.network.ServerConfigurationRepository;',
+            'import com.nuvio.app.features.trakt.TraktConfig;',
+            'public class VerifyReleaseConfig {',
+            '    public static void main(String[] args) {',
+            '        boolean expectTrakt = Boolean.parseBoolean(args[0]);',
+            '        ServerConfiguration active = ServerConfigurationRepository.INSTANCE.getActive().getValue();',
+            '        String officialUrl = active.getBackendUrl();',
+            '        if (!"https://api.nuvio.tv".equals(officialUrl) || active.isCustom()) {',
+            '            throw new AssertionError("Unexpected default backend config: " + officialUrl + " custom=" + active.isCustom());',
+            '        }',
+            '        if (!TraktConfig.CLIENT_SECRET.isEmpty()) {',
+            '            throw new AssertionError("Release build must not bundle a Trakt client secret!");',
+            '        }',
+            '        if (expectTrakt && TraktConfig.CLIENT_ID.isEmpty()) {',
+            '            throw new AssertionError("Expected built-in Trakt Client ID from CI secret, but it was empty.");',
+            '        }',
+            '        if (!expectTrakt && !TraktConfig.CLIENT_ID.isEmpty()) {',
+            '            throw new AssertionError("Expected empty Trakt Client ID when secret is unset.");',
+            '        }',
+            '        System.out.println("Verified officialUrl=" + officialUrl + ", hasBuiltInTrakt=" + !TraktConfig.CLIENT_ID.isEmpty());',
+            '    }',
+            '}'
+          )
+          Set-Content -Path "$checkDir\VerifyReleaseConfig.java" -Value $checkJavaLines -Encoding UTF8
+          & javac -cp "$appDir\*" "$checkDir\VerifyReleaseConfig.java"
+          if ($LASTEXITCODE -ne 0) { throw "javac verification helper failed" }
+          $expectTrakt = if ([string]::IsNullOrWhiteSpace($env:TRAKT_CLIENT_ID)) { "false" } else { "true" }
+          & java -cp "$checkDir;$appDir\*" VerifyReleaseConfig $expectTrakt
+          if ($LASTEXITCODE -ne 0) { throw "Packaged runtime configuration check failed" }
+
+          $msiSha = (Get-FileHash $msiPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsPath = "composeApp\build\compose\release-msis\SHA256SUMS.txt"
+          "$msiSha  $msiName" | Set-Content -Path $sumsPath -Encoding ascii
+          Write-Host "MSI SHA-256: $msiSha  $msiName"
+
+      - name: Upload Windows MSI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: nuvio-ultra-${{ env.RELEASE_VERSION }}-windows-x64
+          path: |
+            composeApp/build/compose/release-msis/Nuvio-Ultra-Windows-x64-${{ env.RELEASE_VERSION }}.msi
+            composeApp/build/compose/release-msis/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create GitHub Release
+        if: inputs.mode == 'draft' || inputs.mode == 'publish'
+        shell: pwsh
+        run: |
+          $msiPath = "composeApp\build\compose\release-msis\Nuvio-Ultra-Windows-x64-$env:RELEASE_VERSION.msi"
+          $sumsPath = "composeApp\build\compose\release-msis\SHA256SUMS.txt"
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $shaLine = (Get-Content $sumsPath -Raw).Trim()
+          $notesLines = @(
+            "## Nuvio Ultra $env:RELEASE_VERSION (Windows x64)",
+            "",
+            "- **Official Nuvio Sync** built in out of the box (plus optional Custom Server support)",
+            "- **One-click 4K/6K AI Upscaling & RIFE Interpolation** — install the AnimeJaNai 3.13.0 engine directly inside Settings or the video player",
+            "- **5 calibrated presets** (Ultra Remaster, Precision 4K, 6K Restore, Reference, Anime4K Shaders) + Original bypass (``Ctrl+Shift+1``-``5``, ``Ctrl+Shift+0``)",
+            "- **Automatic NVIDIA RTX 20/30/40/50 precision** (FP8 on RTX 50-series, FP16 on RTX 20/30/40, clean standard playback on non-NVIDIA GPUs)",
+            "- **One-click Trakt sign-in** (plus optional Custom Trakt App ID override in Settings)",
+            "",
+            "### SHA-256 Checksum",
+            '```text',
+            $shaLine,
+            '```'
+          )
+          Set-Content -Path $notesPath -Value $notesLines -Encoding utf8
+
+          $argsList = @(
+            "release", "create", $env:RELEASE_TAG,
+            "--repo", $env:GITHUB_REPOSITORY,
+            "--target", $env:GITHUB_SHA,
+            "--title", "Nuvio Ultra $env:RELEASE_VERSION",
+            "--notes-file", $notesPath
+          )
+          if ("${{ inputs.mode }}" -eq "draft") {
+            $argsList += "--draft"
+          }
+          if ($env:RELEASE_VERSION -match '-') {
+            $argsList += "--prerelease"
+          }
+          $argsList += @($msiPath, $sumsPath)
+          & gh @argsList
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed with exit code $LASTEXITCODE"
+          }

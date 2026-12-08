@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="stylesheet" href="controls.css">
   <link rel="stylesheet" href="party.css">
+  <link rel="stylesheet" href="animejanai.css">
 </head>
 <body>
   <svg width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute">
@@ -611,11 +612,25 @@
           </div>
         </div>
       </section>
+      <section class="modal-layer player-side-modal" id="animeJaNaiModal" aria-label="Video &amp; AI Settings" hidden>
+        <div class="track-panel player-side-panel ajn-panel">
+          <div class="track-header-row">
+            <div class="track-title" id="animeJaNaiPanelTitle">Video &amp; AI</div>
+            <div class="panel-actions">
+              <button class="panel-button" id="animeJaNaiCloseButton" type="button">Close</button>
+            </div>
+          </div>
+          <div class="ajn-scroll" id="animeJaNaiBody"></div>
+        </div>
+      </section>
+      <aside class="ajn-stats-hud" id="animeJaNaiStatsHud" aria-live="off" hidden></aside>
+      <div class="ajn-toast" id="animeJaNaiToast" role="status" aria-live="polite" hidden></div>
     </div>
   </div>
 
   <script src="loading-indicator.js"></script>
   <script src="party.js"></script>
+  <script src="animejanai.js"></script>
   <script src="controls.js"></script>
 </body>
 </html>

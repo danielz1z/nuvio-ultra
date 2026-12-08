@@ -1,0 +1,457 @@
+/* AnimeJaNai Ultra in-player drawer, hover explainer bar, stats HUD & toast */
+
+.ajn-panel {
+  width: min(468px, 94vw);
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ajn-scroll {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-right: 4px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.ajn-section {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 12px;
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.ajn-section-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.62);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ajn-sub-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.78);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.ajn-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+
+.ajn-badge.ok {
+  background: rgba(34, 197, 94, 0.22);
+  color: #86efac;
+  border: 1px solid rgba(34, 197, 94, 0.4);
+}
+
+.ajn-badge.accent {
+  background: rgba(56, 189, 248, 0.2);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.38);
+}
+
+.ajn-badge.warn {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}
+
+.ajn-seg-row {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+
+.ajn-seg-row.three {
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.ajn-seg-row.four {
+  grid-template-columns: repeat(4, 1fr);
+}
+
+.ajn-seg-btn {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: rgba(255, 255, 255, 0.86);
+  border-radius: 9px;
+  padding: 7px 6px;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  text-align: center;
+  line-height: 1.25;
+}
+
+.ajn-seg-btn:hover {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.26);
+}
+
+.ajn-seg-btn.selected {
+  background: rgba(255, 255, 255, 0.93);
+  color: #0d0d0d;
+  border-color: rgba(255, 255, 255, 0.96);
+}
+
+.ajn-seg-sub {
+  display: block;
+  font-size: 9.5px;
+  font-weight: 500;
+  opacity: 0.72;
+  margin-top: 1px;
+}
+
+.ajn-preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ajn-preset-card {
+  appearance: none;
+  width: 100%;
+  text-align: left;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+  color: #fff;
+  border-radius: 10px;
+  padding: 8px 10px;
+  font-family: inherit;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.ajn-preset-card:hover {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.ajn-preset-card.selected {
+  background: rgba(255, 255, 255, 0.15);
+  border-color: rgba(255, 255, 255, 0.78);
+}
+
+.ajn-preset-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ajn-preset-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #fff;
+}
+
+.ajn-preset-sub {
+  font-size: 10.8px;
+  color: rgba(255, 255, 255, 0.62);
+  margin-top: 2px;
+}
+
+.ajn-hotkey {
+  font-size: 10px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.55);
+  background: rgba(255, 255, 255, 0.07);
+  padding: 2px 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.ajn-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 4px;
+  border-radius: 8px;
+  transition: background 120ms ease;
+}
+
+.ajn-row[data-tip]:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.ajn-row-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.ajn-row-hint {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.56);
+}
+
+.ajn-toggle {
+  appearance: none;
+  width: 40px;
+  height: 22px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  position: relative;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 140ms ease;
+}
+
+.ajn-toggle::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 140ms ease;
+}
+
+.ajn-toggle[aria-checked="true"] {
+  background: #22c55e;
+  border-color: #22c55e;
+}
+
+.ajn-toggle[aria-checked="true"]::after {
+  transform: translateX(18px);
+}
+
+.ajn-select {
+  background: rgba(20, 20, 24, 0.92);
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-family: inherit;
+  font-size: 12px;
+  max-width: 235px;
+}
+
+.ajn-order-note {
+  font-size: 11px;
+  line-height: 1.4;
+  color: rgba(147, 197, 253, 0.95);
+  background: rgba(59, 130, 246, 0.12);
+  border: 1px solid rgba(59, 130, 246, 0.28);
+  border-radius: 8px;
+  padding: 7px 9px;
+}
+
+.ajn-hdr-banner {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 9px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ajn-details {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  padding: 9px 12px;
+}
+
+.ajn-details > summary {
+  cursor: pointer;
+  list-style: none;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.68);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  user-select: none;
+}
+
+.ajn-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.ajn-details > summary::after {
+  content: "▸";
+  font-size: 12px;
+  opacity: 0.7;
+  transition: transform 140ms ease;
+}
+
+.ajn-details[open] > summary::after {
+  transform: rotate(90deg);
+}
+
+.ajn-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 10px;
+}
+
+/* Sticky hover explanation bar pinned cleanly at bottom of drawer */
+.ajn-tip-bar {
+  flex: 0 0 auto;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(125, 211, 252, 0.28);
+  border-radius: 10px;
+  padding: 8px 11px;
+  min-height: 46px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.ajn-tip-bar.idle {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+.ajn-tip-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: #7dd3fc;
+}
+
+.ajn-tip-bar.idle .ajn-tip-title {
+  color: rgba(255, 255, 255, 0.5);
+}
+
+.ajn-tip-text {
+  font-size: 11.5px;
+  line-height: 1.38;
+  color: rgba(244, 244, 245, 0.92);
+}
+
+.ajn-tip-bar.idle .ajn-tip-text {
+  color: rgba(255, 255, 255, 0.54);
+}
+
+.ajn-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+  font-size: 11.5px;
+}
+
+.ajn-stat-k {
+  color: rgba(255, 255, 255, 0.55);
+  font-size: 10.5px;
+}
+
+.ajn-stat-v {
+  color: #fff;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+/* Live Stats HUD overlay (top-left, pointer-events none) */
+.ajn-stats-hud {
+  position: fixed;
+  top: 18px;
+  left: 18px;
+  z-index: 45;
+  pointer-events: none;
+  background: rgba(10, 10, 14, 0.78);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+  padding: 10px 12px;
+  min-width: 280px;
+  max-width: 450px;
+  color: #f4f4f5;
+  font-family: "Nuvio JetBrains Sans", "Segoe UI", sans-serif;
+  font-size: 11.5px;
+  line-height: 1.45;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+}
+
+.ajn-stats-hud-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 700;
+  margin-bottom: 5px;
+  color: #fff;
+}
+
+.ajn-stats-hud-line {
+  color: rgba(244, 244, 245, 0.88);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ajn-stats-hud-line span {
+  color: rgba(255, 255, 255, 0.54);
+}
+
+/* Subtle top-center toast */
+.ajn-toast {
+  position: fixed;
+  top: 22px;
+  left: 50%;
+  transform: translateX(-50%) translateY(-8px);
+  z-index: 60;
+  pointer-events: none;
+  background: rgba(16, 16, 22, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 8px 14px;
+  border-radius: 999px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  opacity: 0;
+  transition: opacity 180ms ease, transform 180ms ease;
+}
+
+.ajn-toast.visible {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}

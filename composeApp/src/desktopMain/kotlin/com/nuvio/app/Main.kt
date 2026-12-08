@@ -29,12 +29,17 @@ import com.nuvio.app.features.discordrpc.DiscordPresenceManager
 import com.nuvio.app.features.p2p.P2pStreamingEngine
 import com.nuvio.app.features.plugins.configureDesktopQuickJsLibrary
 import com.nuvio.app.features.player.PlatformPlayerSurface
+import com.nuvio.app.features.player.PlayerControlsState
 import com.nuvio.app.features.player.desktop.DesktopAppFullscreenController
 import com.nuvio.app.features.player.desktop.DesktopHostOs
+import com.nuvio.app.features.player.desktop.DesktopPlayerPictureInPicture
 import com.nuvio.app.features.player.desktop.DesktopWindowGeometry
 import com.nuvio.app.features.player.desktop.DesktopWindowModeStorage
 import com.nuvio.app.features.player.desktop.NativePlayerBridge
+import com.nuvio.app.features.player.desktop.NativePlayerController
 import com.nuvio.app.features.player.desktop.applyNativeDesktopWindowChrome
+import com.nuvio.app.features.player.desktop.toggleDesktopAppFullscreen
+import kotlinx.coroutines.delay
 import com.nuvio.app.features.player.desktop.configureMacosWindowBeforePeer
 import com.nuvio.app.features.player.desktop.installDesktopAppFullscreenShortcuts
 import com.nuvio.app.features.player.desktop.macosTitleBarDoubleClick
@@ -135,7 +140,11 @@ fun main(args: Array<String>) {
 
         SwingWindow(
             onCloseRequest = closeApplication,
-            title = if (smokePlayerUrl == null) "Nuvio" else "Nuvio Player Smoke",
+            title = if (smokePlayerUrl == null) {
+                if (DesktopHostOs.current == DesktopHostOs.WINDOWS) "Nuvio Ultra" else "Nuvio"
+            } else {
+                "Nuvio Ultra Player Smoke"
+            },
             state = windowState,
             icon = painterResource(appIconState.selected.transparentPreviewResource),
             init = ::configureMacosWindowBeforePeer,
@@ -245,12 +254,97 @@ fun main(args: Array<String>) {
                 // The player surface reads LocalNuvioPlatformDensity, which only
                 // NuvioTheme provides — the bare smoke harness must supply it too.
                 NuvioTheme {
+                    val smokeControllerRef = remember { java.util.concurrent.atomic.AtomicReference<NativePlayerController?>(null) }
+                    val smokeDiag = System.getenv("NUVIO_ANIME_SMOKE_DIAGNOSTICS") == "1"
+                    val smokeSeconds = System.getenv("NUVIO_ANIME_SMOKE_SECONDS")?.toIntOrNull()
+                    val smokePipTest = System.getenv("NUVIO_ANIME_SMOKE_PIP_TEST") == "1"
+                    val smokeFullscreenTest = System.getenv("NUVIO_ANIME_SMOKE_FULLSCREEN_TEST") == "1"
+                    val smokeSlotCycle = System.getenv("NUVIO_ANIME_SMOKE_SLOT_CYCLE")?.split(",")?.mapNotNull { it.trim().toIntOrNull() }.orEmpty()
+                    val smokeShowHud = System.getenv("NUVIO_ANIME_SMOKE_SHOW_HUD") == "1"
+                    val smokeShowControls = System.getenv("NUVIO_ANIME_SMOKE_SHOW_CONTROLS") == "1"
+                    LaunchedEffect(smokePlayerUrl, smokeDiag, smokeSeconds) {
+                        if (!smokeDiag && smokeSeconds == null) return@LaunchedEffect
+                        val startMs = System.currentTimeMillis()
+                        val totalMs = ((smokeSeconds ?: 8).coerceIn(3, 60)) * 1000L
+                        var pipEntered = false
+                        var pipExited = false
+                        var fsEntered = false
+                        var fsExited = false
+                        var hudShown = false
+                        var nextCycleIdx = 0
+                        while (System.currentTimeMillis() - startMs < totalMs) {
+                            delay(1000L)
+                            val elapsed = (System.currentTimeMillis() - startMs) / 1000L
+                            val ctrl = smokeControllerRef.get()
+                            if (ctrl != null) {
+                                if (smokeShowHud && !hudShown && elapsed >= 1L) {
+                                    hudShown = true
+                                    ctrl.setAnimeJaNaiStatsHudVisible(true)
+                                }
+                                if (smokeSlotCycle.isNotEmpty() && nextCycleIdx < smokeSlotCycle.size && elapsed >= 2L + nextCycleIdx * 2L) {
+                                    val targetSlot = smokeSlotCycle[nextCycleIdx++]
+                                    ctrl.switchAnimeJaNaiSlot(targetSlot, false)
+                                    println("[SMOKE t=${elapsed}s] switched slot -> $targetSlot")
+                                }
+                                if (smokeFullscreenTest && !fsEntered && elapsed >= 2L) {
+                                    fsEntered = true
+                                    javax.swing.SwingUtilities.invokeLater { toggleDesktopAppFullscreen(window) }
+                                    println("[SMOKE t=${elapsed}s] toggled borderless fullscreen ON")
+                                }
+                                if (smokeFullscreenTest && fsEntered && !fsExited && elapsed >= 4L) {
+                                    fsExited = true
+                                    javax.swing.SwingUtilities.invokeLater { toggleDesktopAppFullscreen(window) }
+                                    println("[SMOKE t=${elapsed}s] toggled borderless fullscreen OFF")
+                                }
+                                if (smokePipTest && !pipEntered && elapsed >= 3L) {
+                                    pipEntered = true
+                                    DesktopPlayerPictureInPicture.toggle()
+                                    println("[SMOKE t=${elapsed}s] entered PiP")
+                                }
+                                if (smokePipTest && pipEntered && !pipExited && elapsed >= 6L) {
+                                    pipExited = true
+                                    DesktopPlayerPictureInPicture.clear()
+                                    println("[SMOKE t=${elapsed}s] exited PiP")
+                                }
+                                if (smokeDiag) {
+                                    val props = listOf(
+                                        "current-vo", "gpu-api", "hwdec-current",
+                                        "video-params/w", "video-params/h", "video-params/gamma",
+                                        "video-out-params/w", "video-out-params/h", "video-out-params/pixelformat",
+                                        "video-target-params/gamma", "video-target-params/primaries",
+                                        "estimated-vf-fps", "display-fps", "frame-drop-count", "vo-delayed-frame-count",
+                                        "sub-ass-override", "glsl-shaders", "vf",
+                                    ).joinToString(" | ") { k -> "$k=${ctrl.queryMpvStringProperty(k)}" }
+                                    println("[SMOKE t=${elapsed}s pip=${DesktopPlayerPictureInPicture.isEnabled}] $props")
+                                }
+                            }
+                        }
+                        if (smokeSeconds != null) {
+                            closeApplication()
+                        }
+                    }
                     PlatformPlayerSurface(
                         sourceUrl = smokePlayerUrl,
                         modifier = Modifier.fillMaxSize(),
-                        onControllerReady = {},
+                        playerControlsState = PlayerControlsState(
+                            title = "Nuvio Ultra Verification",
+                            showVideoSettings = true,
+                            controlsVisible = smokeShowControls,
+                        ),
+                        onControllerReady = { wrapped ->
+                            // Unwrap AutoSync wrapper if needed via DesktopPlayerPictureInPicture or direct type check.
+                            if (wrapped is NativePlayerController) {
+                                smokeControllerRef.set(wrapped)
+                            } else {
+                                runCatching {
+                                    val field = wrapped.javaClass.getDeclaredField("base")
+                                    field.isAccessible = true
+                                    (field.get(wrapped) as? NativePlayerController)?.let(smokeControllerRef::set)
+                                }
+                            }
+                        },
                         onSnapshot = {},
-                        onError = {},
+                        onError = { err -> if (err != null) println("[SMOKE ERROR] $err") },
                     )
                 }
             }

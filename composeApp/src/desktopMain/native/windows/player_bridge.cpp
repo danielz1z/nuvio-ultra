@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <d3d11.h>
+#include <dxgi.h>
 #include <dwmapi.h>
 #include <shlobj.h>
 #include <wrl.h>
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <cwctype>
 #include <deque>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -50,6 +52,7 @@ typedef enum mpv_event_id {
     MPV_EVENT_NONE = 0,
     MPV_EVENT_SHUTDOWN = 1,
     MPV_EVENT_LOG_MESSAGE = 2,
+    MPV_EVENT_START_FILE = 6,
     MPV_EVENT_END_FILE = 7,
     MPV_EVENT_VIDEO_RECONFIG = 17,
 } mpv_event_id;
@@ -254,6 +257,320 @@ std::string lowerCopy(std::string value) {
         return (char)std::tolower(ch);
     });
     return value;
+}
+
+std::string normalizeForwardSlashes(std::string value) {
+    std::replace(value.begin(), value.end(), '\\', '/');
+    return value;
+}
+
+std::string jsonEscapeUtf8(const std::string &value) {
+    std::string out;
+    out.reserve(value.size() + 8);
+    for (unsigned char ch : value) {
+        switch (ch) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (ch < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned int)ch);
+                    out += buf;
+                } else {
+                    out.push_back((char)ch);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+std::string extractJsonStringGlobal(const std::wstring &json, const std::wstring &field) {
+    std::wstring key = L"\"" + field + L"\"";
+    size_t keyIndex = json.find(key);
+    if (keyIndex == std::wstring::npos) return std::string();
+    size_t colon = json.find(L':', keyIndex + key.size());
+    if (colon == std::wstring::npos) return std::string();
+    size_t start = json.find_first_not_of(L" \t\r\n", colon + 1);
+    if (start == std::wstring::npos || json[start] != L'"') return std::string();
+
+    std::wstring result;
+    bool escaping = false;
+    for (size_t index = start + 1; index < json.size(); index++) {
+        wchar_t ch = json[index];
+        if (escaping) {
+            switch (ch) {
+                case L'"': result.push_back(L'"'); break;
+                case L'\\': result.push_back(L'\\'); break;
+                case L'/': result.push_back(L'/'); break;
+                case L'b': result.push_back(L'\b'); break;
+                case L'f': result.push_back(L'\f'); break;
+                case L'n': result.push_back(L'\n'); break;
+                case L'r': result.push_back(L'\r'); break;
+                case L't': result.push_back(L'\t'); break;
+                default: result.push_back(ch); break;
+            }
+            escaping = false;
+            continue;
+        }
+        if (ch == L'\\') {
+            escaping = true;
+            continue;
+        }
+        if (ch == L'"') break;
+        result.push_back(ch);
+    }
+    return toUtf8(result);
+}
+
+double extractJsonNumberGlobal(const std::wstring &json, const std::wstring &field, double fallback) {
+    std::wstring key = L"\"" + field + L"\"";
+    size_t keyIndex = json.find(key);
+    if (keyIndex == std::wstring::npos) return fallback;
+    size_t colon = json.find(L':', keyIndex + key.size());
+    if (colon == std::wstring::npos) return fallback;
+    size_t start = json.find_first_not_of(L" \t\r\n", colon + 1);
+    if (start == std::wstring::npos) return fallback;
+    size_t end = start;
+    while (end < json.size()) {
+        wchar_t ch = json[end];
+        if (!(std::iswdigit(ch) || ch == L'-' || ch == L'+' || ch == L'.' || ch == L'e' || ch == L'E')) {
+            break;
+        }
+        end++;
+    }
+    if (end <= start) return fallback;
+    try {
+        return std::stod(json.substr(start, end - start));
+    } catch (...) {
+        return fallback;
+    }
+}
+
+bool extractJsonBoolGlobal(const std::wstring &json, const std::wstring &field, bool fallback) {
+    std::wstring key = L"\"" + field + L"\"";
+    size_t keyIndex = json.find(key);
+    if (keyIndex == std::wstring::npos) return fallback;
+    size_t colon = json.find(L':', keyIndex + key.size());
+    if (colon == std::wstring::npos) return fallback;
+    size_t start = json.find_first_not_of(L" \t\r\n", colon + 1);
+    if (start == std::wstring::npos) return fallback;
+    if (json.compare(start, 4, L"true") == 0) return true;
+    if (json.compare(start, 5, L"false") == 0) return false;
+    return fallback;
+}
+
+std::string readTextFileUtf8(const std::string &path) {
+    if (path.empty()) return std::string();
+    std::wstring widePath = toWide(path);
+    HANDLE hFile = CreateFileW(
+        widePath.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (hFile == INVALID_HANDLE_VALUE) return std::string();
+    LARGE_INTEGER size = {};
+    if (!GetFileSizeEx(hFile, &size) || size.QuadPart <= 0 || size.QuadPart > 262144) {
+        CloseHandle(hFile);
+        return std::string();
+    }
+    std::string buffer((size_t)size.QuadPart, '\0');
+    DWORD bytesRead = 0;
+    BOOL ok = ReadFile(hFile, buffer.data(), (DWORD)buffer.size(), &bytesRead, nullptr);
+    CloseHandle(hFile);
+    if (!ok) return std::string();
+    buffer.resize(bytesRead);
+    return buffer;
+}
+
+enum class TransferState {
+    Unknown,
+    ConfirmedSdr,
+    HdrBypass,
+};
+
+constexpr int kAnimeJaNaiMaxSlot = 13;
+
+struct AnimeJaNaiSessionConfig {
+    bool isAnimeJaNai = false;
+    int desiredSlot = 6;
+    std::string ajiLibPath;
+    std::string confPath;
+    std::string modelDir;
+    std::string rifeModelDir;
+    std::string trtexecPath;
+    std::string statsLogPath;
+    std::string shaderDir;
+    std::string lumaShaderPath;
+    std::string chromaShaderPath;
+    std::string vulkanDevice;
+    bool debandEnabled = true;
+    bool staticGrainEnabled = false;
+    bool chromaCleanupEnabled = true;
+    std::string shaderStyle = "CLEAN_LINES";
+    std::string colorLook = "CINEMA";
+    std::string oledSdrMode = "POWER22_SDR";
+    int oledTargetPeakNits = 400;
+    std::string hdrExpansionToneMapper = "spline";
+    bool preserveAssTypesetting = true;
+    bool pipAutoBypass = true;
+    bool skipVsrOn4k = true;
+    bool skipVsrOnHdr = true;
+    bool initialStatsHudVisible = false;
+
+    static AnimeJaNaiSessionConfig fromJson(const std::string &jsonUtf8) {
+        AnimeJaNaiSessionConfig cfg;
+        if (jsonUtf8.empty()) return cfg;
+        std::wstring j = toWide(jsonUtf8);
+        std::string pipeline = lowerCopy(trim(extractJsonStringGlobal(j, L"pipeline")));
+        cfg.isAnimeJaNai = (pipeline == "anime_janai");
+        cfg.desiredSlot = std::max(0, std::min(kAnimeJaNaiMaxSlot, (int)std::llround(extractJsonNumberGlobal(j, L"desiredSlot", 6.0))));
+        cfg.ajiLibPath = normalizeForwardSlashes(extractJsonStringGlobal(j, L"ajiLibPath"));
+        cfg.confPath = normalizeForwardSlashes(extractJsonStringGlobal(j, L"confPath"));
+        cfg.modelDir = normalizeForwardSlashes(extractJsonStringGlobal(j, L"modelDir"));
+        cfg.rifeModelDir = normalizeForwardSlashes(extractJsonStringGlobal(j, L"rifeModelDir"));
+        cfg.trtexecPath = normalizeForwardSlashes(extractJsonStringGlobal(j, L"trtexecPath"));
+        cfg.statsLogPath = normalizeForwardSlashes(extractJsonStringGlobal(j, L"statsLogPath"));
+        cfg.shaderDir = normalizeForwardSlashes(extractJsonStringGlobal(j, L"shaderDir"));
+        cfg.lumaShaderPath = normalizeForwardSlashes(extractJsonStringGlobal(j, L"lumaShaderPath"));
+        cfg.chromaShaderPath = normalizeForwardSlashes(extractJsonStringGlobal(j, L"chromaShaderPath"));
+        cfg.vulkanDevice = trim(extractJsonStringGlobal(j, L"vulkanDevice"));
+        cfg.debandEnabled = extractJsonBoolGlobal(j, L"debandEnabled", true);
+        cfg.staticGrainEnabled = extractJsonBoolGlobal(j, L"staticGrainEnabled", false);
+        cfg.chromaCleanupEnabled = extractJsonBoolGlobal(j, L"chromaCleanupEnabled", true);
+        std::string style = trim(extractJsonStringGlobal(j, L"shaderStyle"));
+        if (!style.empty()) cfg.shaderStyle = style;
+        std::string color = trim(extractJsonStringGlobal(j, L"colorLook"));
+        if (!color.empty()) cfg.colorLook = color;
+        std::string sdrMode = trim(extractJsonStringGlobal(j, L"oledSdrMode"));
+        if (!sdrMode.empty()) cfg.oledSdrMode = sdrMode;
+        cfg.oledTargetPeakNits = std::max(250, std::min(1500, (int)std::llround(extractJsonNumberGlobal(j, L"oledTargetPeakNits", 400.0))));
+        std::string mapper = trim(extractJsonStringGlobal(j, L"hdrExpansionToneMapper"));
+        if (!mapper.empty()) cfg.hdrExpansionToneMapper = mapper;
+        cfg.preserveAssTypesetting = extractJsonBoolGlobal(j, L"preserveAssTypesetting", true);
+        cfg.pipAutoBypass = extractJsonBoolGlobal(j, L"pipAutoBypass", true);
+        cfg.skipVsrOn4k = extractJsonBoolGlobal(j, L"skipVsrOn4k", true);
+        cfg.skipVsrOnHdr = extractJsonBoolGlobal(j, L"skipVsrOnHdr", true);
+        cfg.initialStatsHudVisible = extractJsonBoolGlobal(j, L"initialStatsHudVisible", false);
+        if (cfg.isAnimeJaNai && (cfg.ajiLibPath.empty() || cfg.confPath.empty() || cfg.modelDir.empty())) {
+            cfg.isAnimeJaNai = false;
+        }
+        return cfg;
+    }
+};
+
+bool fileExistsUtf8(const std::string &path) {
+    if (path.empty()) return false;
+    DWORD attrs = GetFileAttributesW(toWide(path).c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+std::string joinShaderPath(const std::string &dir, const char *filename) {
+    if (dir.empty() || !filename || !*filename) return std::string();
+    std::string out = dir;
+    if (out.back() != '/' && out.back() != '\\') out.push_back('/');
+    out += filename;
+    return normalizeForwardSlashes(out);
+}
+
+thread_local std::string gThreadSessionVideoConfigJson;
+
+std::string queryPreferredNvidiaGpuNameNative() {
+    HMODULE dxgiMod = LoadLibraryW(L"dxgi.dll");
+    if (!dxgiMod) return std::string();
+    using CreateDXGIFactory1Fn = HRESULT (WINAPI *)(REFIID, void **);
+    auto createFactory = reinterpret_cast<CreateDXGIFactory1Fn>(GetProcAddress(dxgiMod, "CreateDXGIFactory1"));
+    std::string bestName;
+    SIZE_T bestVram = 0;
+    if (createFactory) {
+        ComPtr<IDXGIFactory1> factory;
+        if (SUCCEEDED(createFactory(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(factory.GetAddressOf()))) && factory) {
+            for (UINT i = 0; ; i++) {
+                ComPtr<IDXGIAdapter1> adapter;
+                if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+                if (!adapter) continue;
+                DXGI_ADAPTER_DESC1 desc = {};
+                if (FAILED(adapter->GetDesc1(&desc))) continue;
+                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+                if (desc.VendorId == 0x10DE && desc.DedicatedVideoMemory >= bestVram) {
+                    bestVram = desc.DedicatedVideoMemory;
+                    bestName = trim(toUtf8(desc.Description));
+                }
+            }
+        }
+    }
+    FreeLibrary(dxgiMod);
+    return bestName;
+}
+
+int queryDisplayRefreshHzNative(HWND hwnd) {
+    HMONITOR monitor = (hwnd && IsWindow(hwnd))
+        ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (!monitor) return 60;
+    MONITORINFOEXW info = {};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info)) return 60;
+    DEVMODEW devMode = {};
+    devMode.dmSize = sizeof(devMode);
+    if (!EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &devMode)) return 60;
+    int hz = (int)devMode.dmDisplayFrequency;
+    return (hz >= 24 && hz <= 540) ? hz : 60;
+}
+
+int queryMonitorSdrWhiteNitsNative(HWND hwnd) {
+    HMONITOR monitor = (hwnd && IsWindow(hwnd))
+        ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (!monitor) return 203;
+    MONITORINFOEXW monInfo = {};
+    monInfo.cbSize = sizeof(monInfo);
+    if (!GetMonitorInfoW(monitor, &monInfo)) return 203;
+
+    UINT32 numPaths = 0;
+    UINT32 numModes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
+        return 203;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) != ERROR_SUCCESS) {
+        return 203;
+    }
+    for (UINT32 i = 0; i < numPaths; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName = {};
+        srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        srcName.header.size = sizeof(srcName);
+        srcName.header.adapterId = paths[i].sourceInfo.adapterId;
+        srcName.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&srcName.header) != ERROR_SUCCESS) continue;
+        if (_wcsicmp(srcName.viewGdiDeviceName, monInfo.szDevice) != 0) continue;
+
+        DISPLAYCONFIG_SDR_WHITE_LEVEL sdrWhite = {};
+        sdrWhite.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        sdrWhite.header.size = sizeof(sdrWhite);
+        sdrWhite.header.adapterId = paths[i].targetInfo.adapterId;
+        sdrWhite.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&sdrWhite.header) == ERROR_SUCCESS && sdrWhite.SDRWhiteLevel > 0) {
+            int nits = (int)std::llround((double)sdrWhite.SDRWhiteLevel * 80.0 / 1000.0);
+            if (nits >= 80 && nits <= 480) return nits;
+        }
+        break;
+    }
+    return 203;
+}
+
+bool isAnimeUpscaleSlotActive(int slot) {
+    return (slot >= 1 && slot <= 8) || slot == 12 || slot == 13;
 }
 
 COLORREF rgbIntToColorRef(jint rgb) {
@@ -499,11 +816,11 @@ std::wstring localAppDataDirectory(const wchar_t *name) {
     }
     std::wstring directory(localAppData);
     CoTaskMemFree(localAppData);
-    directory += L"\\Nuvio\\";
+    directory += L"\\NuvioUltra\\";
     directory += name;
     int createResult = SHCreateDirectoryExW(nullptr, directory.c_str(), nullptr);
     if (createResult != ERROR_SUCCESS && createResult != ERROR_ALREADY_EXISTS && createResult != ERROR_FILE_EXISTS) {
-        throw std::runtime_error("Failed to create Nuvio local data directory");
+        throw std::runtime_error("Failed to create NuvioUltra local data directory");
     }
     return directory;
 }
@@ -586,7 +903,7 @@ struct MpvApi {
 
         wchar_t envPath[32768] = {};
         DWORD envCapacity = (DWORD)(sizeof(envPath) / sizeof(envPath[0]));
-        DWORD envLength = GetEnvironmentVariableW(L"NUVIO_LIBMPV_PATH", envPath, envCapacity);
+        DWORD envLength = GetEnvironmentVariableW(L"NUVIO_ANIME_LIBMPV_OVERRIDE", envPath, envCapacity);
         if (envLength > 0 && envLength < envCapacity) {
             candidates.emplace_back(envPath, envPath + envLength);
         }
@@ -595,9 +912,6 @@ struct MpvApi {
         if (!moduleDir.empty()) {
             candidates.push_back(moduleDir + L"\\libmpv-2.dll");
         }
-        candidates.push_back(L"libmpv-2.dll");
-        candidates.push_back(L"C:\\Program Files (x86)\\Nuvio\\app\\native\\libmpv-2.dll");
-        candidates.push_back(L"C:\\msys64\\ucrt64\\bin\\libmpv-2.dll");
 
         for (const std::wstring &candidate : candidates) {
             if (candidate.find(L'\\') != std::wstring::npos || candidate.find(L'/') != std::wstring::npos) {
@@ -609,7 +923,7 @@ struct MpvApi {
         }
 
         if (!library) {
-            loadFailure = "Unable to load libmpv-2.dll. Bundle it under native/windows or set NUVIO_LIBMPV_PATH.";
+            loadFailure = "Unable to load bundled AnimeJaNai libmpv-2.dll. Run scripts/windows/fetch-animejanai-runtime.ps1 or set NUVIO_ANIME_LIBMPV_OVERRIDE.";
             return;
         }
 
@@ -896,6 +1210,7 @@ public:
     // ClearKey keys for FFmpeg's DASH/MP4/HLS demuxers (see clearKeyLavfOptions), set before
     // initialize() starts the UI thread that reads it. Never logged.
     std::string lavfOptions;
+    AnimeJaNaiSessionConfig sessionConfig;
 
     void initialize(
         HWND host,
@@ -910,7 +1225,8 @@ public:
         bool nvidiaRtxHdrEnabled,
         jobject sink,
         jmethodID method,
-        jmethodID logMethodId
+        jmethodID logMethodId,
+        jmethodID stringEventMethodId
     ) {
         if (!host || !IsWindow(host)) {
             throw std::runtime_error("Unable to resolve the AWT host HWND for native playback.");
@@ -920,7 +1236,24 @@ public:
         eventSink = sink;
         eventMethod = method;
         logMethod = logMethodId;
+        stringEventMethod = stringEventMethodId;
         hostHwnd = host;
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            requestedSlot = sessionConfig.desiredSlot;
+            activeSlot = 0;
+            transferState = TransferState::Unknown;
+            userHdrOverride = false;
+            inPipBypass = false;
+            pureReferenceMode = false;
+            ajiFailed = false;
+            statsHudVisible = sessionConfig.initialStatsHudVisible;
+            drawerOpen = false;
+            trtBuilding = false;
+            trtWePaused = false;
+            unknownGammaWarned = false;
+            sessionStartTime = std::chrono::steady_clock::now();
+        }
 
         auto initState = std::make_shared<InitializationState>();
         auto self = shared_from_this();
@@ -1016,6 +1349,7 @@ public:
         }
         eventMethod = nullptr;
         logMethod = nullptr;
+        stringEventMethod = nullptr;
         javaVm = nullptr;
     }
 
@@ -1034,6 +1368,19 @@ public:
         if (shuttingDown.load()) return;
         layoutNativeSubviews();
         syncControls();
+        if (sessionConfig.isAnimeJaNai) {
+            pollTensorRtEngineMonitor();
+            checkUnknownGammaDiagnostic();
+            checkMonitorSdrWhiteChange();
+        }
+        bool shouldPushStats = false;
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            shouldPushStats = statsHudVisible || drawerOpen;
+        }
+        if (shouldPushStats) {
+            pushAnimeJaNaiStatsToWeb();
+        }
     }
 
     void updateControlsJson(const std::string &controlsJson) {
@@ -1418,7 +1765,11 @@ private:
         double assScale = appliedSubtitleFontSize / 54.0;
         std::string assOverride = !isAss
             ? "no"
-            : (!appliedSubtitleUseLibass ? "force" : (std::abs(assScale - 1.0) <= 0.001 ? "no" : "scale"));
+            : (!appliedSubtitleUseLibass
+                ? "force"
+                : ((sessionConfig.isAnimeJaNai && sessionConfig.preserveAssTypesetting) || std::abs(assScale - 1.0) <= 0.001
+                    ? "no"
+                    : "scale"));
         double effectiveScale = assOverride == "scale" ? assScale : 1.0;
         int64_t effectivePosition = assOverride == "scale" ? 100 : appliedSubtitleRawPosition;
         std::string styleOverride = assOverride == "force"
@@ -1510,6 +1861,36 @@ private:
     jobject eventSink = nullptr;
     jmethodID eventMethod = nullptr;
     jmethodID logMethod = nullptr;
+    jmethodID stringEventMethod = nullptr;
+
+    std::mutex animeMutex;
+    std::mutex visualApplyMutex;
+    TransferState transferState = TransferState::Unknown;
+    bool userHdrOverride = false;
+    int activeSlot = 0;
+    int requestedSlot = 6;
+    int prePureRefSlot = 6;
+    bool inPipBypass = false;
+    bool pureReferenceMode = false;
+    bool ajiFailed = false;
+    bool statsHudVisible = false;
+    bool drawerOpen = false;
+    bool trtBuilding = false;
+    bool trtWePaused = false;
+    int lastQueriedSdrWhiteNits = 203;
+    int lastAppliedPeakNits = 400;
+    HMONITOR lastSdrWhiteMonitor = nullptr;
+    std::chrono::steady_clock::time_point lastSdrWhiteCheckTime;
+    long long lastVideoInW = 0;
+    long long lastVideoInH = 0;
+    std::string lastAppliedShaderSpec;
+    std::string lastAppliedColorSpec;
+    std::chrono::steady_clock::time_point trtBuildStart;
+    std::chrono::steady_clock::time_point sessionStartTime;
+    bool unknownGammaWarned = false;
+    std::string trtBuildName;
+    std::string trtBuildRes;
+    std::string pendingAnimeStateJson;
 
     std::atomic_bool controlsWebReady = false;
     std::atomic_bool layoutSubviewsPending = false;
@@ -1755,15 +2136,52 @@ private:
                                                 UINT virtualKey = 0;
                                                 args->get_KeyEventKind(&keyEventKind);
                                                 args->get_VirtualKey(&virtualKey);
-                                                if (
-                                                    virtualKey == VK_F11 &&
-                                                    (
-                                                        keyEventKind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN ||
-                                                        keyEventKind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
-                                                    )
-                                                ) {
+                                                bool isKeyDown =
+                                                    keyEventKind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN ||
+                                                    keyEventKind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN;
+                                                if (virtualKey == VK_F11 && isKeyDown) {
                                                     args->put_Handled(TRUE);
                                                     acceleratorSelf->sendPlayerEvent("toggleFullscreen", 0.0);
+                                                    return S_OK;
+                                                }
+                                                if (isKeyDown) {
+                                                    bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                                                    bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                                                    bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                                                    if (ctrl && shift && !alt) {
+                                                        if (acceleratorSelf->sessionConfig.isAnimeJaNai && virtualKey == '0') {
+                                                            args->put_Handled(TRUE);
+                                                            acceleratorSelf->togglePureReferenceAbFromShortcut();
+                                                            return S_OK;
+                                                        }
+                                                        if (acceleratorSelf->sessionConfig.isAnimeJaNai && virtualKey >= '1' && virtualKey <= '5') {
+                                                            args->put_Handled(TRUE);
+                                                            int presetIndex = (int)(virtualKey - '0');
+                                                            static const char *kPresetNames[] = {
+                                                                "",
+                                                                "Ultra Remaster",
+                                                                "Precision 4K",
+                                                                "6K Restore (24 fps)",
+                                                                "Reference",
+                                                                "Anime4K Shaders"
+                                                            };
+                                                            acceleratorSelf->showWebToast(std::string("Look: ") + kPresetNames[presetIndex]);
+                                                            acceleratorSelf->sendPlayerStringEvent(
+                                                                "animeJaNaiShortcut",
+                                                                std::string("{\"action\":\"selectLookPresetShortcut\",\"index\":") + std::to_string(presetIndex) + "}"
+                                                            );
+                                                            return S_OK;
+                                                        }
+                                                        if (virtualKey == 'J') {
+                                                            args->put_Handled(TRUE);
+                                                            bool nextHud = acceleratorSelf->toggleStatsHudFromShortcut();
+                                                            acceleratorSelf->sendPlayerStringEvent(
+                                                                "animeJaNaiShortcut",
+                                                                std::string("{\"action\":\"statsHud\",\"visible\":") + (nextHud ? "true" : "false") + "}"
+                                                            );
+                                                            return S_OK;
+                                                        }
+                                                    }
                                                 }
                                                 return S_OK;
                                             }
@@ -1840,41 +2258,94 @@ private:
             setMpvOptionStringLocked("keep-open", "yes");
             setMpvOptionStringLocked("sub-ass-override", "no");
             setMpvOptionStringLocked("volume-max", "200");
-            setMpvOptionStringLocked("vo", "gpu-next,gpu,");
-            if (rtxVideoEnabled) {
-                setMpvOptionStringLocked("gpu-api", "d3d11");
-                setMpvOptionStringLocked("hwdec", "d3d11va");
-                setMpvOptionStringLocked("d3d11-adapter", "NVIDIA");
-            } else {
-                setMpvOptionStringLocked("gpu-api", "auto");
-                setMpvOptionStringLocked("hwdec", "auto");
-            }
-            setMpvOptionStringLocked("hwdec-codecs", "all");
 
-            rtxSuperResolution = nvidiaRtxSuperResolutionEnabled;
-            rtxHdr = nvidiaRtxHdrEnabled;
-            appliedVideoFilter = rtxVideoFilter(false);
-            if (!appliedVideoFilter.empty()) {
-                setMpvOptionStringLocked("vf", appliedVideoFilter.c_str());
-            }
-            setMpvOptionStringLocked("target-colorspace-hint", "yes");
-            if (decoderPriority == 0) {
-                setMpvOptionStringLocked("vd-lavc-software-fallback", "no");
-            } else if (decoderPriority == 2) {
-                setMpvOptionStringLocked("hwdec", "no");
-                setMpvOptionStringLocked("vd-lavc-software-fallback", "yes");
+            // Explicit stable off-defaults for the forked libmpv subtitle options under config=no.
+            setMpvOptionStringLocked("sub-gpu-raster", "no");
+            setMpvOptionStringLocked("sub-render-ahead-frames", "0");
+            setMpvOptionStringLocked("sub-ass-render-threads", "1");
+            setMpvOptionStringLocked("sub-present-guard-ms", "0");
+            setMpvOptionStringLocked("osd-render-res-cap", "0");
+
+            if (sessionConfig.isAnimeJaNai) {
+                rtxSuperResolution = false;
+                rtxHdr = false;
+                appliedVideoFilter.clear();
+
+                // Pipeline A: CUDA + Vulkan zero-copy AnimeJaNai Ultra
+                setMpvOptionStringLocked("vo", "gpu-next");
+                setMpvOptionStringLocked("gpu-api", "vulkan");
+                if (!sessionConfig.vulkanDevice.empty()) {
+                    setMpvOptionStringLocked("vulkan-device", sessionConfig.vulkanDevice.c_str());
+                }
+                setMpvOptionStringLocked("hwdec", "nvdec");
+                setMpvOptionStringLocked("hwdec-codecs", "all");
+                setMpvOptionStringLocked("hwdec-software-fallback", "yes");
+                setMpvOptionStringLocked("vd-lavc-threads", "4");
+                setMpvOptionStringLocked("vulkan-queue-count", "3");
+                setMpvOptionStringLocked("audio-buffer", "0.6");
+                setMpvOptionStringLocked("profile", "high-quality");
+                setMpvOptionStringLocked("dither-depth", "auto");
+                setMpvOptionStringLocked("video-sync", "audio");
+
+                // Start safe before VIDEO_RECONFIG confirms SDR (slot=0, shaders & HDR expansion off).
+                setMpvOptionStringLocked("target-colorspace-hint", "yes");
+                setMpvOptionStringLocked("target-colorspace-hint-mode", "source");
+                setMpvOptionStringLocked("tone-mapping", "bt.2390");
+                setMpvOptionStringLocked("inverse-tone-mapping", "no");
+
+                // Initial debanding (zero moving grain unless static grain hooks are enabled;
+                // shaders + color look activate as soon as VIDEO_RECONFIG confirms SDR).
+                if (sessionConfig.debandEnabled) {
+                    setMpvOptionStringLocked("deband", "yes");
+                    setMpvOptionStringLocked("deband-iterations", "2");
+                    setMpvOptionStringLocked("deband-threshold", "48");
+                    setMpvOptionStringLocked("deband-range", "16");
+                    setMpvOptionStringLocked("deband-grain", "0");
+                } else {
+                    setMpvOptionStringLocked("deband", "no");
+                }
+
+                // Install @aji starting safely at slot=0 until VIDEO_RECONFIG confirms SDR.
+                std::string ajiVf = buildAnimeJaNaiVfSpec(0);
+                setMpvOptionStringLocked("vf", ajiVf.c_str());
+                appliedVideoFilter = ajiVf;
             } else {
-                setMpvOptionStringLocked("vd-lavc-software-fallback", "yes");
-            }
-            setMpvOptionStringLocked("vd-lavc-threads", "4");
-            setMpvOptionStringLocked("tone-mapping", "bt.2390");
-            setMpvOptionStringLocked("dither-depth", "auto");
-            if (fastProfile) {
-                setMpvOptionStringLocked("profile", "fast");
-            } else {
-                setMpvOptionStringLocked("deband", "yes");
-                setMpvOptionStringLocked("scale", "spline36");
-                setMpvOptionStringLocked("cscale", "spline36");
+                // Pipeline B: Stock D3D11 / Native HDR10 & NVIDIA RTX Video
+                setMpvOptionStringLocked("vo", "gpu-next,gpu,");
+                if (rtxVideoEnabled) {
+                    setMpvOptionStringLocked("gpu-api", "d3d11");
+                    setMpvOptionStringLocked("hwdec", "d3d11va");
+                    setMpvOptionStringLocked("d3d11-adapter", "NVIDIA");
+                } else {
+                    setMpvOptionStringLocked("gpu-api", "auto");
+                    setMpvOptionStringLocked("hwdec", "auto");
+                }
+                setMpvOptionStringLocked("hwdec-codecs", "all");
+
+                // Defer d3d11vpp installation until VIDEO_RECONFIG knows dimensions & transfer.
+                rtxSuperResolution = nvidiaRtxSuperResolutionEnabled;
+                rtxHdr = nvidiaRtxHdrEnabled;
+                appliedVideoFilter.clear();
+
+                setMpvOptionStringLocked("target-colorspace-hint", "yes");
+                if (decoderPriority == 0) {
+                    setMpvOptionStringLocked("hwdec-software-fallback", "no");
+                } else if (decoderPriority == 2) {
+                    setMpvOptionStringLocked("hwdec", "no");
+                    setMpvOptionStringLocked("hwdec-software-fallback", "yes");
+                } else {
+                    setMpvOptionStringLocked("hwdec-software-fallback", "yes");
+                }
+                setMpvOptionStringLocked("vd-lavc-threads", "4");
+                setMpvOptionStringLocked("tone-mapping", "bt.2390");
+                setMpvOptionStringLocked("dither-depth", "auto");
+                if (fastProfile) {
+                    setMpvOptionStringLocked("profile", "fast");
+                } else {
+                    setMpvOptionStringLocked("deband", "yes");
+                    setMpvOptionStringLocked("scale", "spline36");
+                    setMpvOptionStringLocked("cscale", "spline36");
+                }
             }
             setMpvOptionStringLocked("demuxer-max-bytes", "150MiB");
             setMpvOptionStringLocked("demuxer-max-back-bytes", "50MiB");
@@ -2032,7 +2503,21 @@ private:
         if (type == "controlsReady") {
             controlsWebReady.store(true);
             flushPendingControlsJsonIfReady();
+            flushPendingAnimeStateIfReady();
             syncControls();
+            bool shouldPush = false;
+            {
+                std::lock_guard<std::mutex> lock(animeMutex);
+                shouldPush = statsHudVisible || drawerOpen;
+            }
+            if (shouldPush) {
+                pushAnimeJaNaiStatsToWeb();
+            }
+            return;
+        }
+        if (type == "animeJaNaiCommand") {
+            std::string payload = extractJsonString(messageJson, L"payload");
+            handleAnimeJaNaiWebCommand(payload);
             return;
         }
         if (type == "selectSubtitleTrack") {
@@ -2125,32 +2610,1015 @@ private:
         }
     }
 
-    std::string rtxVideoFilter(bool sourceIsSdr) const {
-        const bool hdr = rtxHdr && sourceIsSdr;
-        if (rtxSuperResolution && hdr) {
+    std::string rtxVideoFilter(bool enableVsr, bool enableHdr) const {
+        if (enableVsr && enableHdr) {
             return "d3d11vpp=scale=2:scaling-mode=nvidia:format=x2bgr10:nvidia-true-hdr,format=x2bgr10:transfer=pq:primaries=bt.2020";
         }
-        if (rtxSuperResolution) {
+        if (enableVsr) {
             return "d3d11vpp=scale=2:scaling-mode=nvidia";
         }
-        if (hdr) {
+        if (enableHdr) {
             return "d3d11vpp=format=x2bgr10:nvidia-true-hdr,format=x2bgr10:transfer=pq:primaries=bt.2020";
         }
         return "";
     }
 
     void updateRtxVideoFilter() {
-        if (!rtxHdr) return;
-        std::string gamma = stringProperty("video-params/gamma", "");
-        if (gamma.empty()) return;
-        const bool sourceIsSdr = gamma != "pq" && gamma != "hlg";
-        std::string wanted = rtxVideoFilter(sourceIsSdr);
+        if (sessionConfig.isAnimeJaNai) return;
+        if (!rtxSuperResolution && !rtxHdr) return;
+        long long w = int64Property("video-params/w", 0);
+        long long h = int64Property("video-params/h", 0);
+        std::string gamma = lowerCopy(trim(stringProperty("video-params/gamma", "")));
+        std::string colormatrix = lowerCopy(trim(stringProperty("video-params/colormatrix", "")));
+        if (w <= 0 || h <= 0 || gamma.empty()) return;
+        const bool sourceIsSdr = gamma != "pq" && gamma != "hlg" && colormatrix != "dolbyvision";
+        const bool isNative4k = (w >= 3840 || h >= 2160);
+        const bool enableVsr = rtxSuperResolution &&
+            (!sessionConfig.skipVsrOn4k || !isNative4k) &&
+            (!sessionConfig.skipVsrOnHdr || sourceIsSdr);
+        const bool enableHdr = rtxHdr && sourceIsSdr;
+        std::string wanted = rtxVideoFilter(enableVsr, enableHdr);
         if (wanted == appliedVideoFilter) return;
-        std::lock_guard<std::mutex> lock(mpvMutex);
-        if (!mpv) return;
-        mpvApi().setPropertyString(mpv, "vf", wanted.c_str());
-        appliedVideoFilter = wanted;
+        {
+            std::lock_guard<std::mutex> lock(mpvMutex);
+            if (!mpv) return;
+            int rc = mpvApi().setPropertyString(mpv, "vf", wanted.c_str());
+            if (rc < 0) {
+                std::string msg = "Failed to set Pipeline B RTX vf='" + wanted + "': " + mpvApi().errorText(rc);
+                sendPlayerLog("nuvio-rtx", 30, msg.c_str());
+                return;
+            }
+            appliedVideoFilter = wanted;
+        }
+        std::string info = "Pipeline B RTX filter updated (w=" + std::to_string(w) +
+            " h=" + std::to_string(h) + " gamma=" + gamma +
+            " vsr=" + (enableVsr ? "on" : "skipped") +
+            " hdr=" + (enableHdr ? "on" : "off") + ")";
+        sendPlayerLog("nuvio-rtx", 50, info.c_str());
     }
+
+    std::string buildAnimeJaNaiVfSpec(int slot) const {
+        std::ostringstream vf;
+        vf << "@aji:animejanai"
+           << ":lib=[" << sessionConfig.ajiLibPath << "]"
+           << ":conf=[" << sessionConfig.confPath << "]"
+           << ":model-dir=[" << sessionConfig.modelDir << "]";
+        if (!sessionConfig.rifeModelDir.empty()) {
+            vf << ":rife-model-dir=[" << sessionConfig.rifeModelDir << "]";
+        }
+        if (!sessionConfig.trtexecPath.empty()) {
+            vf << ":trtexec=[" << sessionConfig.trtexecPath << "]";
+        }
+        if (!sessionConfig.statsLogPath.empty()) {
+            vf << ":stats=[" << sessionConfig.statsLogPath << "]";
+        }
+        vf << ":slot=" << std::max(0, std::min(kAnimeJaNaiMaxSlot, slot));
+        return vf.str();
+    }
+
+    void sendAnimeJaNaiSlotCommandToMpv(int slot) {
+        std::string slotStr = std::to_string(std::max(0, std::min(kAnimeJaNaiMaxSlot, slot)));
+        command({"vf-command", "aji", "slot", slotStr});
+        if (isPaused()) {
+            command({"no-osd", "seek", "0", "exact"});
+        }
+    }
+
+    std::vector<std::string> buildAnimeJaNaiShaderPaths(
+        bool effChromaCleanup,
+        bool effGrain,
+        const std::string &effShaderStyle,
+        bool aiUpscalingActive
+    ) const {
+        std::vector<std::string> paths;
+        auto addFile = [&](const std::string &fullPath) {
+            if (!fullPath.empty() && fileExistsUtf8(fullPath)) {
+                paths.push_back(fullPath);
+            }
+        };
+        auto addNamed = [&](const char *filename) {
+            addFile(joinShaderPath(sessionConfig.shaderDir, filename));
+        };
+
+        if (effShaderStyle == "ANIME4K") {
+            addNamed("nlmeans.glsl");
+            addNamed("Anime4K_Clamp_Highlights.glsl");
+            addNamed("Anime4K_Restore_CNN_VL.glsl");
+            addNamed("Anime4K_Upscale_CNN_x2_VL.glsl");
+            addNamed("Anime4K_Restore_CNN_M.glsl");
+            addNamed("Anime4K_AutoDownscalePre_x2.glsl");
+            addNamed("Anime4K_AutoDownscalePre_x4.glsl");
+            addNamed("Anime4K_Upscale_CNN_x2_M.glsl");
+            addNamed("Anime4K_Thin_HQ.glsl");
+            addNamed("Anime4K_Thin_Fast.glsl");
+            addNamed("Anime4K_Thin_VeryFast.glsl");
+            if (effGrain) {
+                addNamed("Nuvio_StaticGrain_Output.glsl");
+            }
+            return paths;
+        }
+
+        // AnimeJaNai AI outputs 3840x2160 yuv444p16 (full 4:4:4 chroma), where CfL_Prediction's
+        // CHROMA.w < LUMA.w guard skips every frame. Only attach CfL_Prediction on non-AI 4:2:0 paths.
+        if (effChromaCleanup && !aiUpscalingActive) {
+            addNamed("CfL_Prediction.glsl");
+        }
+
+        if (effShaderStyle == "CLEAN_LINES") {
+            addNamed("Nuvio_NLMeans_4K.glsl");
+            addNamed("Nuvio_Clamp_Highlights_4K.glsl");
+            addNamed("Anime4K_Restore_CNN_M.glsl");
+            addNamed("Nuvio_Thin_Clean_HQ.glsl");
+            addNamed("Nuvio_Darken_Clean_HQ.glsl");
+        } else if (effShaderStyle == "LINES_ONLY") {
+            addNamed("Nuvio_Clamp_Highlights_4K.glsl");
+            addNamed("Anime4K_Restore_CNN_M.glsl");
+            addNamed("Nuvio_Thin_Clean_HQ.glsl");
+            addNamed("Nuvio_Darken_Clean_HQ.glsl");
+        }
+
+        // Static film grain hooks OUTPUT (after all denoising, CNN restore, thinning, and darkening)
+        // so it never feeds frozen noise into sharpening or line-darkening passes.
+        if (effGrain) {
+            addNamed("Nuvio_StaticGrain_Output.glsl");
+        }
+        return paths;
+    }
+
+    // Caller must hold visualApplyMutex. Applies current shader, deband, scaler, OLED, and color state idempotently.
+    void applyEffectiveAnimeVisualsLocked() {
+        if (!sessionConfig.isAnimeJaNai) return;
+
+        bool confirmedSdr = false;
+        bool allowShaders = false;
+        bool pureRef = false;
+        bool deband = true;
+        bool grain = false;
+        bool chromaCleanup = true;
+        bool aiUpscalingActive = false;
+        std::string shaderStyle;
+        std::string colorLook;
+        std::string sdrMode;
+        int peakNits = 400;
+        std::string toneMapper;
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            confirmedSdr = (transferState == TransferState::ConfirmedSdr);
+            allowShaders = confirmedSdr || userHdrOverride;
+            pureRef = pureReferenceMode;
+            deband = sessionConfig.debandEnabled;
+            grain = sessionConfig.staticGrainEnabled;
+            chromaCleanup = sessionConfig.chromaCleanupEnabled;
+            bool withinAiRes = (lastVideoInW <= 0 || (lastVideoInW <= 2048 && lastVideoInH <= 1152));
+            aiUpscalingActive = !pureRef && !inPipBypass && withinAiRes && isAnimeUpscaleSlotActive(activeSlot);
+            shaderStyle = sessionConfig.shaderStyle;
+            colorLook = sessionConfig.colorLook;
+            sdrMode = sessionConfig.oledSdrMode;
+            peakNits = sessionConfig.oledTargetPeakNits;
+            toneMapper = sessionConfig.hdrExpansionToneMapper;
+        }
+
+        const bool effDeband = !pureRef && deband;
+        const bool effGrain = !pureRef && allowShaders && grain;
+        const bool effChroma = !pureRef && allowShaders && chromaCleanup;
+        const std::string effStyle = (!pureRef && allowShaders) ? shaderStyle : "NONE";
+        std::vector<std::string> shaderPaths = (!pureRef && allowShaders)
+            ? buildAnimeJaNaiShaderPaths(effChroma, effGrain, effStyle, aiUpscalingActive)
+            : std::vector<std::string>{};
+
+        std::ostringstream shaderKey;
+        shaderKey << (effDeband ? "1" : "0") << "|" << (effGrain ? "1" : "0") << "|" << effStyle;
+        for (const auto &p : shaderPaths) shaderKey << "|" << p;
+        std::string nextShaderSpec = shaderKey.str();
+
+        HWND targetHwnd = containerHwnd ? containerHwnd : hostHwnd;
+        HMONITOR currentMonitor = (targetHwnd && IsWindow(targetHwnd))
+            ? MonitorFromWindow(targetHwnd, MONITOR_DEFAULTTONEAREST)
+            : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        int sdrWhiteNits = queryMonitorSdrWhiteNitsNative(targetHwnd);
+        std::string effToneMapper = (toneMapper == "bt.2446a") ? "bt.2446a" : "spline";
+        int effPeakNits = std::max(std::max(300, std::min(1500, peakNits)), sdrWhiteNits + 20);
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            lastQueriedSdrWhiteNits = sdrWhiteNits;
+            lastAppliedPeakNits = effPeakNits;
+            lastSdrWhiteMonitor = currentMonitor;
+            lastSdrWhiteCheckTime = std::chrono::steady_clock::now();
+        }
+        std::ostringstream colorKey;
+        colorKey << (confirmedSdr ? "1" : "0") << "|" << (pureRef ? "1" : "0") << "|"
+                 << sdrMode << "|" << effPeakNits << "|" << sdrWhiteNits << "|"
+                 << effToneMapper << "|" << colorLook;
+        std::string nextColorSpec = colorKey.str();
+
+        {
+            std::lock_guard<std::mutex> lock(mpvMutex);
+            if (!mpv) return;
+
+            if (nextShaderSpec != lastAppliedShaderSpec) {
+                if (effDeband) {
+                    setMpvPropertyStringCheckedLocked("deband", "yes");
+                    setMpvPropertyStringCheckedLocked("deband-iterations", "2");
+                    setMpvPropertyStringCheckedLocked("deband-threshold", effStyle == "ANIME4K" ? "45" : "48");
+                    setMpvPropertyStringCheckedLocked("deband-range", "16");
+                    setMpvPropertyStringCheckedLocked("deband-grain", (effStyle == "ANIME4K" && !effGrain) ? "20" : "0");
+                } else {
+                    setMpvPropertyStringCheckedLocked("deband", "no");
+                }
+                if (effStyle == "ANIME4K") {
+                    setMpvPropertyStringCheckedLocked("scale", "ewa_lanczos");
+                    setMpvPropertyStringCheckedLocked("cscale", "ewa_lanczos");
+                    setMpvPropertyStringCheckedLocked("scale-blur", "1.05");
+                    setMpvPropertyStringCheckedLocked("scale-antiring", "0.7");
+                    setMpvPropertyStringCheckedLocked("cscale-antiring", "0.7");
+                    setMpvPropertyStringCheckedLocked("sigmoid-upscaling", "yes");
+                } else {
+                    setMpvPropertyStringCheckedLocked("scale", "lanczos");
+                    setMpvPropertyStringCheckedLocked("cscale", "spline36");
+                    setMpvPropertyStringCheckedLocked("dscale", "ewa_lanczossharp");
+                    setMpvPropertyStringCheckedLocked("correct-downscaling", "yes");
+                    setMpvPropertyStringCheckedLocked("linear-downscaling", "no");
+                    setMpvPropertyStringCheckedLocked("scale-blur", "0");
+                    setMpvPropertyStringCheckedLocked("scale-antiring", "0");
+                    setMpvPropertyStringCheckedLocked("cscale-antiring", "0");
+                    setMpvPropertyStringCheckedLocked("sigmoid-upscaling", "yes");
+                }
+                const char *clrCmd[] = {"change-list", "glsl-shaders", "clr", "", nullptr};
+                mpvApi().command(mpv, clrCmd);
+                for (const auto &shaderPath : shaderPaths) {
+                    const char *addCmd[] = {"change-list", "glsl-shaders", "append", shaderPath.c_str(), nullptr};
+                    mpvApi().command(mpv, addCmd);
+                }
+                lastAppliedShaderSpec = nextShaderSpec;
+            }
+
+            if (nextColorSpec != lastAppliedColorSpec) {
+                if (!confirmedSdr || pureRef) {
+                    setMpvPropertyStringCheckedLocked("target-colorspace-hint", "yes");
+                    setMpvPropertyStringCheckedLocked("target-colorspace-hint-mode", "source");
+                    setMpvPropertyStringCheckedLocked("inverse-tone-mapping", "no");
+                    setMpvPropertyStringCheckedLocked("hdr-reference-white", "auto");
+                    setMpvPropertyStringCheckedLocked("hdr-compute-peak", "auto");
+                    setMpvPropertyStringCheckedLocked("gamut-mapping-mode", "auto");
+                    setMpvPropertyStringCheckedLocked("target-prim", "auto");
+                    setMpvPropertyStringCheckedLocked("target-trc", "auto");
+                    setMpvPropertyStringCheckedLocked("target-peak", "auto");
+                    setMpvPropertyStringCheckedLocked("target-contrast", "auto");
+                    setMpvPropertyStringCheckedLocked("tone-mapping", "bt.2390");
+                    setMpvPropertyStringCheckedLocked("treat-srgb-as-power22", "auto");
+                    setMpvPropertyStringCheckedLocked("contrast", "0");
+                    setMpvPropertyStringCheckedLocked("brightness", "0");
+                    setMpvPropertyStringCheckedLocked("saturation", "0");
+                    setMpvPropertyStringCheckedLocked("gamma", "0");
+                } else {
+                    const bool isHdrBoost = (sdrMode == "HDR_EXPANSION");
+                    if (isHdrBoost) {
+                        std::string peakStr = std::to_string(effPeakNits);
+                        std::string refWhiteStr = std::to_string(sdrWhiteNits);
+                        setMpvPropertyStringCheckedLocked("target-colorspace-hint", "yes");
+                        setMpvPropertyStringCheckedLocked("target-colorspace-hint-mode", "target");
+                        setMpvPropertyStringCheckedLocked("target-prim", "bt.2020");
+                        setMpvPropertyStringCheckedLocked("target-trc", "pq");
+                        setMpvPropertyStringCheckedLocked("hdr-reference-white", refWhiteStr.c_str());
+                        setMpvPropertyStringCheckedLocked("target-peak", peakStr.c_str());
+                        setMpvPropertyStringCheckedLocked("target-contrast", "inf");
+                        setMpvPropertyStringCheckedLocked("inverse-tone-mapping", "yes");
+                        setMpvPropertyStringCheckedLocked("hdr-compute-peak", "no");
+                        setMpvPropertyStringCheckedLocked("gamut-mapping-mode", "perceptual");
+                        setMpvPropertyStringCheckedLocked("tone-mapping", effToneMapper.c_str());
+                        setMpvPropertyStringCheckedLocked("treat-srgb-as-power22", "auto");
+                    } else if (sdrMode == "POWER22_SDR") {
+                        setMpvPropertyStringCheckedLocked("target-colorspace-hint", "yes");
+                        setMpvPropertyStringCheckedLocked("target-colorspace-hint-mode", "source");
+                        setMpvPropertyStringCheckedLocked("inverse-tone-mapping", "no");
+                        setMpvPropertyStringCheckedLocked("hdr-reference-white", "auto");
+                        setMpvPropertyStringCheckedLocked("hdr-compute-peak", "auto");
+                        setMpvPropertyStringCheckedLocked("gamut-mapping-mode", "auto");
+                        setMpvPropertyStringCheckedLocked("target-prim", "auto");
+                        setMpvPropertyStringCheckedLocked("target-trc", "auto");
+                        setMpvPropertyStringCheckedLocked("target-peak", "auto");
+                        setMpvPropertyStringCheckedLocked("target-contrast", "auto");
+                        setMpvPropertyStringCheckedLocked("tone-mapping", "bt.2390");
+                        setMpvPropertyStringCheckedLocked("treat-srgb-as-power22", "output");
+                    } else {
+                        setMpvPropertyStringCheckedLocked("target-colorspace-hint", "yes");
+                        setMpvPropertyStringCheckedLocked("target-colorspace-hint-mode", "source");
+                        setMpvPropertyStringCheckedLocked("inverse-tone-mapping", "no");
+                        setMpvPropertyStringCheckedLocked("hdr-reference-white", "auto");
+                        setMpvPropertyStringCheckedLocked("hdr-compute-peak", "auto");
+                        setMpvPropertyStringCheckedLocked("gamut-mapping-mode", "auto");
+                        setMpvPropertyStringCheckedLocked("target-prim", "auto");
+                        setMpvPropertyStringCheckedLocked("target-trc", "auto");
+                        setMpvPropertyStringCheckedLocked("target-peak", "auto");
+                        setMpvPropertyStringCheckedLocked("target-contrast", "auto");
+                        setMpvPropertyStringCheckedLocked("tone-mapping", "bt.2390");
+                        setMpvPropertyStringCheckedLocked("treat-srgb-as-power22", "auto");
+                    }
+
+                    // Never stack positive contrast/brightness/gamma boosts before inverse tone mapping in HDR Boost.
+                    int contrastVal = 0;
+                    int brightnessVal = 0;
+                    int saturationVal = 0;
+                    int gammaVal = 0;
+                    if (colorLook == "CINEMA") {
+                        contrastVal = isHdrBoost ? 0 : 1;
+                        brightnessVal = 0;
+                        saturationVal = 6;
+                        gammaVal = isHdrBoost ? 0 : -3;
+                    } else if (colorLook == "DEEP_CONTRAST") {
+                        contrastVal = isHdrBoost ? 0 : 2;
+                        brightnessVal = isHdrBoost ? 0 : -6;
+                        saturationVal = 2;
+                        gammaVal = isHdrBoost ? 0 : 2;
+                    } else if (colorLook == "VIVID_OLED") {
+                        contrastVal = isHdrBoost ? 0 : 2;
+                        brightnessVal = isHdrBoost ? 0 : -1;
+                        saturationVal = 14;
+                        gammaVal = isHdrBoost ? 0 : -3;
+                    }
+                    setMpvPropertyStringCheckedLocked("contrast", std::to_string(contrastVal).c_str());
+                    setMpvPropertyStringCheckedLocked("brightness", std::to_string(brightnessVal).c_str());
+                    setMpvPropertyStringCheckedLocked("saturation", std::to_string(saturationVal).c_str());
+                    setMpvPropertyStringCheckedLocked("gamma", std::to_string(gammaVal).c_str());
+                }
+                lastAppliedColorSpec = nextColorSpec;
+            }
+        }
+    }
+
+    void checkMonitorSdrWhiteChange() {
+        bool inHdrBoost = false;
+        int prevWhite = 203;
+        HMONITOR prevMonitor = nullptr;
+        std::chrono::steady_clock::time_point prevCheck;
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            inHdrBoost = (transferState == TransferState::ConfirmedSdr) &&
+                !pureReferenceMode &&
+                (sessionConfig.oledSdrMode == "HDR_EXPANSION");
+            prevWhite = lastQueriedSdrWhiteNits;
+            prevMonitor = lastSdrWhiteMonitor;
+            prevCheck = lastSdrWhiteCheckTime;
+        }
+        if (!inHdrBoost) return;
+
+        HWND targetHwnd = containerHwnd ? containerHwnd : hostHwnd;
+        HMONITOR currentMonitor = (targetHwnd && IsWindow(targetHwnd))
+            ? MonitorFromWindow(targetHwnd, MONITOR_DEFAULTTONEAREST)
+            : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        auto now = std::chrono::steady_clock::now();
+        // Fast-path: check monitor handle every tick for instant drag recalibration,
+        // but throttle full DisplayConfig queries on the same monitor to every 3s.
+        bool monitorChanged = (currentMonitor != prevMonitor);
+        bool intervalElapsed = (prevCheck.time_since_epoch().count() == 0) ||
+            (now - prevCheck >= std::chrono::seconds(3));
+        if (!monitorChanged && !intervalElapsed) return;
+
+        int currentWhite = queryMonitorSdrWhiteNitsNative(targetHwnd);
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            lastSdrWhiteMonitor = currentMonitor;
+            lastSdrWhiteCheckTime = now;
+        }
+        if (currentWhite != prevWhite) {
+            {
+                std::lock_guard<std::mutex> applyLock(visualApplyMutex);
+                applyEffectiveAnimeVisualsLocked();
+            }
+            pushAnimeJaNaiStatsToWeb();
+        }
+    }
+
+    void handleAnimeJaNaiStartFile() {
+        if (!sessionConfig.isAnimeJaNai) return;
+        std::lock_guard<std::mutex> applyLock(visualApplyMutex);
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            transferState = TransferState::Unknown;
+            userHdrOverride = false;
+            unknownGammaWarned = false;
+            lastVideoInW = 0;
+            lastVideoInH = 0;
+            sessionStartTime = std::chrono::steady_clock::now();
+            activeSlot = 0;
+        }
+        lastAppliedShaderSpec.clear();
+        lastAppliedColorSpec.clear();
+        applyEffectiveAnimeVisualsLocked();
+        sendAnimeJaNaiSlotCommandToMpv(0);
+    }
+
+    void handleAnimeJaNaiVideoReconfig() {
+        if (!sessionConfig.isAnimeJaNai) return;
+        std::string gamma = lowerCopy(trim(stringProperty("video-params/gamma", "")));
+        std::string colormatrix = lowerCopy(trim(stringProperty("video-params/colormatrix", "")));
+        // Keep slot 0 and HDR expansion off while transfer function is unknown.
+        if (gamma.empty()) {
+            return;
+        }
+        long long inW = int64Property("video-params/w", 0);
+        long long inH = int64Property("video-params/h", 0);
+
+        const bool isHdr = (gamma == "pq" || gamma == "hlg" || colormatrix == "dolbyvision");
+        bool shouldActivateSlot = false;
+        int slotToApply = 0;
+        bool shouldNotifyHdrToast = false;
+        bool isUserHdrOverride = false;
+
+        std::lock_guard<std::mutex> applyLock(visualApplyMutex);
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            if (inW > 0 && inH > 0) {
+                lastVideoInW = inW;
+                lastVideoInH = inH;
+            }
+            isUserHdrOverride = userHdrOverride;
+            if (isHdr) {
+                if (transferState != TransferState::HdrBypass) {
+                    shouldNotifyHdrToast = !userHdrOverride;
+                }
+                if (!userHdrOverride) {
+                    transferState = TransferState::HdrBypass;
+                    activeSlot = 0;
+                }
+            } else {
+                if (transferState != TransferState::HdrBypass || userHdrOverride) {
+                    transferState = TransferState::ConfirmedSdr;
+                    int target = (inPipBypass || pureReferenceMode) ? 0 : requestedSlot;
+                    if (target != activeSlot) {
+                        activeSlot = target;
+                        shouldActivateSlot = true;
+                        slotToApply = target;
+                    }
+                }
+            }
+        }
+
+        applyEffectiveAnimeVisualsLocked();
+
+        if (isHdr && !isUserHdrOverride) {
+            sendAnimeJaNaiSlotCommandToMpv(0);
+            if (shouldNotifyHdrToast) {
+                sendPlayerLog("nuvio-animejanai", 50, ("HDR source detected (gamma=" + gamma + ") — AnimeJaNai bypassed to slot 0").c_str());
+                showWebToast("HDR source detected — AnimeJaNai paused for native HDR");
+            }
+        } else if (shouldActivateSlot) {
+            sendAnimeJaNaiSlotCommandToMpv(slotToApply);
+            sendPlayerLog("nuvio-animejanai", 50, ("Confirmed SDR (gamma=" + gamma + ") — activated AnimeJaNai slot " + std::to_string(slotToApply)).c_str());
+        }
+        postUiTask([self = shared_from_this()]() { self->pushAnimeJaNaiStatsToWeb(); });
+    }
+
+    void checkUnknownGammaDiagnostic() {
+        bool shouldWarn = false;
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            if (transferState == TransferState::Unknown && !unknownGammaWarned) {
+                auto elapsed = std::chrono::steady_clock::now() - sessionStartTime;
+                if (elapsed >= std::chrono::seconds(4)) {
+                    shouldWarn = true;
+                }
+            }
+        }
+        if (shouldWarn && doubleProperty("time-pos", 0.0) > 0.5) {
+            {
+                std::lock_guard<std::mutex> lock(animeMutex);
+                if (transferState != TransferState::Unknown || unknownGammaWarned) return;
+                unknownGammaWarned = true;
+            }
+            sendPlayerLog("nuvio-animejanai", 30, "video-params/gamma is still empty after 4s of playback; keeping slot 0 safe until SDR is confirmed");
+        }
+    }
+
+    void showWebToast(const std::string &message) {
+        postUiTask([self = shared_from_this(), message]() {
+            if (self->shuttingDown.load() || !self->webView || !self->controlsWebReady.load()) return;
+            std::wstring script =
+                L"(function(){if(window.animeJaNaiToast)window.animeJaNaiToast(" +
+                javaScriptStringLiteral(message) + L");})()";
+            self->webView->ExecuteScript(script.c_str(), nullptr);
+        });
+    }
+
+    void flushPendingAnimeStateIfReady() {
+        if (!webView || !controlsWebReady.load()) return;
+        std::string stateJson;
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            stateJson = pendingAnimeStateJson;
+        }
+        if (stateJson.empty()) return;
+        std::wstring script =
+            L"(function(){if(window.animeJaNaiState)window.animeJaNaiState(JSON.parse(" +
+            javaScriptStringLiteral(stateJson) + L"));})()";
+        webView->ExecuteScript(script.c_str(), nullptr);
+    }
+
+    void pollTensorRtEngineMonitor() {
+        if (sessionConfig.statsLogPath.empty()) return;
+        std::string statsText = readTextFileUtf8(sessionConfig.statsLogPath);
+        bool isBuildingNow = statsText.find("Building TensorRT engine") != std::string::npos;
+
+        bool wasPausedByUs = false;
+        bool wasBuilding = false;
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            wasPausedByUs = trtWePaused;
+            wasBuilding = trtBuilding;
+        }
+
+        // Respect manual user unpause mid-build (matches animejanai_engine_monitor.lua).
+        if (wasPausedByUs && !isPaused()) {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            trtWePaused = false;
+            wasPausedByUs = false;
+        }
+
+        if (isBuildingNow && !wasBuilding) {
+            bool pausedNow = isPaused();
+            if (!pausedNow) {
+                setPaused(true);
+                wasPausedByUs = true;
+            }
+            std::string name = "model";
+            std::string res = "";
+            size_t pos = statsText.find("Building TensorRT engine for ");
+            if (pos != std::string::npos) {
+                std::string tail = statsText.substr(pos + 29);
+                size_t forPos = tail.find(" for ");
+                if (forPos != std::string::npos) {
+                    name = tail.substr(0, forPos);
+                    size_t endPos = tail.find_first_of(" \r\n", forPos + 5);
+                    res = tail.substr(forPos + 5, endPos == std::string::npos ? std::string::npos : endPos - (forPos + 5));
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(animeMutex);
+                trtBuilding = true;
+                trtWePaused = wasPausedByUs;
+                trtBuildStart = std::chrono::steady_clock::now();
+                trtBuildName = name;
+                trtBuildRes = res;
+            }
+            showWebToast("Building TensorRT engine for " + name + (res.empty() ? "" : (" (" + res + ")")) + "...");
+            sendPlayerLog("nuvio-animejanai", 50, ("TensorRT engine build started: " + name + " " + res).c_str());
+        } else if (!isBuildingNow && wasBuilding) {
+            bool failed = statsText.find("build FAILED") != std::string::npos;
+            std::string name;
+            {
+                std::lock_guard<std::mutex> lock(animeMutex);
+                trtBuilding = false;
+                wasPausedByUs = trtWePaused;
+                trtWePaused = false;
+                name = trtBuildName;
+            }
+            if (wasPausedByUs) {
+                setPaused(false);
+            }
+            if (failed) {
+                showWebToast("TensorRT engine build failed for " + name + " — upscaling disabled");
+            } else {
+                showWebToast("TensorRT engine ready for " + name + " — upscaling active");
+            }
+        } else if (isBuildingNow) {
+            // Wake vf_animejanai while paused so it observes completion!
+            command({"vf-command", "aji", "poll", "1"});
+        }
+    }
+
+    void pushAnimeJaNaiStatsToWeb() {
+        if (!webView || !controlsWebReady.load()) return;
+
+        long long inW = int64Property("video-params/w", 0);
+        long long inH = int64Property("video-params/h", 0);
+        long long outW = int64Property("video-out-params/w", 0);
+        long long outH = int64Property("video-out-params/h", 0);
+        std::string inGamma = stringProperty("video-params/gamma", "");
+        std::string inPrim = stringProperty("video-params/primaries", "");
+        std::string targetGamma = stringProperty("video-target-params/gamma", "");
+        std::string targetPrim = stringProperty("video-target-params/primaries", "");
+        std::string outFmt = stringProperty("video-out-params/pixelformat", "");
+        std::string hwdec = stringProperty("hwdec-current", "");
+        std::string gpuApi = stringProperty("gpu-api", "");
+        if (gpuApi.empty() || gpuApi == "auto") {
+            gpuApi = sessionConfig.isAnimeJaNai ? "vulkan" : "d3d11";
+        }
+        double srcFps = doubleProperty("container-fps", 0.0);
+        double vfFps = doubleProperty("estimated-vf-fps", 0.0);
+        double dispFps = doubleProperty("display-fps", 0.0);
+        long long drops = int64Property("frame-drop-count", 0);
+        long long delayed = int64Property("vo-delayed-frame-count", 0);
+
+        std::string ajiLog = sessionConfig.isAnimeJaNai ? readTextFileUtf8(sessionConfig.statsLogPath) : "";
+        std::string ajiSummary;
+        std::string ajiGpu;
+        std::string ajiBackend;
+        std::string ajiModel;
+        bool sawFp8 = false;
+        bool sawFp16 = false;
+        bool sawNative = false;
+        bool sawTrt = false;
+        if (!ajiLog.empty()) {
+            std::istringstream iss(ajiLog);
+            std::string line;
+            while (std::getline(iss, line)) {
+                std::string t = trim(line);
+                if (t.empty()) continue;
+                if (t.rfind("GPU:", 0) == 0) {
+                    ajiGpu = trim(t.substr(4));
+                } else if (t.rfind("Upscale Profile:", 0) == 0) {
+                    ajiModel = trim(t.substr(16));
+                } else if (t.find("native kernels:") != std::string::npos) {
+                    sawNative = true;
+                    if (t.find("FP8 SPAN") != std::string::npos) sawFp8 = true;
+                    if (t.find("FP16 SPAN") != std::string::npos) sawFp16 = true;
+                } else if (t.find("TensorRT") != std::string::npos) {
+                    sawTrt = true;
+                }
+                if (!ajiSummary.empty()) ajiSummary += "\n";
+                ajiSummary += t;
+            }
+            if (sawNative) {
+                ajiBackend = sawFp8 ? "CUDA Native (FP8 Blackwell)" : (sawFp16 ? "CUDA Native (FP16)" : "CUDA Native");
+            } else if (sawTrt) {
+                ajiBackend = "TensorRT";
+            }
+        }
+
+        int curSlot = 0;
+        int reqSlot = 0;
+        TransferState ts = TransferState::Unknown;
+        bool hdrOverride = false;
+        bool pureRef = false;
+        bool failed = false;
+        bool hudVis = false;
+        bool trtBld = false;
+        bool pipBy = false;
+        int sdrWhite = 203;
+        int effPeak = 400;
+        std::string curShaderStyle;
+        std::string curColorLook;
+        bool curChromaCleanup = true;
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            curSlot = activeSlot;
+            reqSlot = requestedSlot;
+            ts = transferState;
+            hdrOverride = userHdrOverride;
+            pureRef = pureReferenceMode;
+            failed = ajiFailed;
+            hudVis = statsHudVisible;
+            trtBld = trtBuilding;
+            pipBy = inPipBypass;
+            sdrWhite = lastQueriedSdrWhiteNits;
+            effPeak = lastAppliedPeakNits;
+            curShaderStyle = sessionConfig.shaderStyle;
+            curColorLook = sessionConfig.colorLook;
+            curChromaCleanup = sessionConfig.chromaCleanupEnabled;
+        }
+
+        const char *transferStr = (ts == TransferState::ConfirmedSdr) ? "CONFIRMED_SDR"
+            : (ts == TransferState::HdrBypass ? "HDR_BYPASS" : "UNKNOWN");
+
+        std::ostringstream js;
+        js << "{"
+           << "\"pipeline\":\"" << (sessionConfig.isAnimeJaNai ? "ANIME_JANAI" : "STANDARD_RTX") << "\","
+           << "\"activeSlot\":" << curSlot << ","
+           << "\"requestedSlot\":" << reqSlot << ","
+           << "\"transferState\":\"" << transferStr << "\","
+           << "\"userHdrOverride\":" << (hdrOverride ? "true" : "false") << ","
+           << "\"sdrWhiteNits\":" << sdrWhite << ","
+           << "\"effectivePeakNits\":" << effPeak << ","
+           << "\"pureReference\":" << (pureRef ? "true" : "false") << ","
+           << "\"shaderStyle\":\"" << jsonEscapeUtf8(curShaderStyle) << "\","
+           << "\"colorLook\":\"" << jsonEscapeUtf8(curColorLook) << "\","
+           << "\"chromaCleanup\":" << (curChromaCleanup ? "true" : "false") << ","
+           << "\"ajiFailed\":" << (failed ? "true" : "false") << ","
+           << "\"statsHudVisible\":" << (hudVis ? "true" : "false") << ","
+           << "\"trtBuilding\":" << (trtBld ? "true" : "false") << ","
+           << "\"inPipBypass\":" << (pipBy ? "true" : "false") << ","
+           << "\"inW\":" << inW << ",\"inH\":" << inH << ","
+           << "\"outW\":" << outW << ",\"outH\":" << outH << ","
+           << "\"inGamma\":\"" << jsonEscapeUtf8(inGamma) << "\","
+           << "\"inPrimaries\":\"" << jsonEscapeUtf8(inPrim) << "\","
+           << "\"targetGamma\":\"" << jsonEscapeUtf8(targetGamma) << "\","
+           << "\"targetPrimaries\":\"" << jsonEscapeUtf8(targetPrim) << "\","
+           << "\"outFormat\":\"" << jsonEscapeUtf8(outFmt) << "\","
+           << "\"hwdec\":\"" << jsonEscapeUtf8(hwdec) << "\","
+           << "\"gpuApi\":\"" << jsonEscapeUtf8(gpuApi) << "\","
+           << "\"vulkanDevice\":\"" << jsonEscapeUtf8(sessionConfig.vulkanDevice) << "\","
+           << "\"srcFps\":" << srcFps << ","
+           << "\"vfFps\":" << vfFps << ","
+           << "\"displayFps\":" << dispFps << ","
+           << "\"frameDrops\":" << drops << ","
+           << "\"delayedFrames\":" << delayed << ","
+           << "\"rtxVf\":\"" << jsonEscapeUtf8(sessionConfig.isAnimeJaNai ? "" : appliedVideoFilter) << "\","
+           << "\"ajiGpu\":\"" << jsonEscapeUtf8(ajiGpu) << "\","
+           << "\"ajiBackend\":\"" << jsonEscapeUtf8(ajiBackend) << "\","
+           << "\"ajiModel\":\"" << jsonEscapeUtf8(ajiModel) << "\","
+           << "\"ajiRawLog\":\"" << jsonEscapeUtf8(ajiSummary) << "\""
+           << "}";
+
+        std::wstring script =
+            L"(function(){if(window.animeJaNaiStats)window.animeJaNaiStats(JSON.parse(" +
+            javaScriptStringLiteral(js.str()) + L"));})()";
+        webView->ExecuteScript(script.c_str(), nullptr);
+    }
+
+    void handleAnimeJaNaiWebCommand(const std::string &payload) {
+        if (payload.empty()) return;
+        std::wstring j = toWide(payload);
+        std::string action = extractJsonStringGlobal(j, L"action");
+        if (action == "setDrawerOpen") {
+            bool open = extractJsonBoolGlobal(j, L"open", false);
+            setAnimeJaNaiDrawerOpen(open);
+            return;
+        }
+        if (action == "selectSlot") {
+            int slot = (int)std::llround(extractJsonNumberGlobal(j, L"slot", 0.0));
+            bool allowHdrOverride = extractJsonBoolGlobal(j, L"allowHdrOverride", false);
+            switchAnimeJaNaiSlot(slot, allowHdrOverride);
+            return;
+        } else if (action == "togglePureReference") {
+            bool enabled = extractJsonBoolGlobal(j, L"enabled", false);
+            setPureReferenceMode(enabled);
+        } else if (action == "toggleStatsHud") {
+            bool visible = extractJsonBoolGlobal(j, L"visible", false);
+            setAnimeJaNaiStatsHudVisible(visible);
+        } else if (action == "overrideHdrBypass") {
+            bool allow = extractJsonBoolGlobal(j, L"enabled", true);
+            {
+                std::lock_guard<std::mutex> applyLock(visualApplyMutex);
+                int slotToApply = -1;
+                {
+                    std::lock_guard<std::mutex> lock(animeMutex);
+                    userHdrOverride = allow;
+                    if (transferState == TransferState::HdrBypass) {
+                        if (allow && !inPipBypass && !pureReferenceMode) {
+                            activeSlot = requestedSlot;
+                            slotToApply = requestedSlot;
+                        } else if (!allow) {
+                            activeSlot = 0;
+                            slotToApply = 0;
+                        }
+                    }
+                }
+                applyEffectiveAnimeVisualsLocked();
+                if (slotToApply >= 0) {
+                    sendAnimeJaNaiSlotCommandToMpv(slotToApply);
+                }
+            }
+            postUiTask([self = shared_from_this()]() { self->pushAnimeJaNaiStatsToWeb(); });
+        }
+        // Forward every command to Kotlin for persistence / conf regeneration / pipeline switch.
+        sendPlayerStringEvent("animeJaNaiCommand", payload);
+    }
+
+    bool toggleStatsHudFromShortcut() {
+        bool next = false;
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            statsHudVisible = !statsHudVisible;
+            next = statsHudVisible;
+        }
+        postUiTask([self = shared_from_this()]() {
+            self->pushAnimeJaNaiStatsToWeb();
+        });
+        return next;
+    }
+
+    void togglePureReferenceAbFromShortcut() {
+        bool nextPure = false;
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            nextPure = !pureReferenceMode;
+        }
+        setPureReferenceMode(nextPure);
+        showWebToast(nextPure ? "A/B Compare: Pure Reference (AI + Filters Off)" : "A/B Compare: AnimeJaNai Restored");
+        sendPlayerStringEvent("animeJaNaiShortcut", std::string("{\"action\":\"pureReference\",\"enabled\":") + (nextPure ? "true" : "false") + "}");
+    }
+
+    void setPureReferenceMode(bool enabled) {
+        if (!sessionConfig.isAnimeJaNai) return;
+        {
+            std::lock_guard<std::mutex> applyLock(visualApplyMutex);
+            int slotToApply = 0;
+            {
+                std::lock_guard<std::mutex> lock(animeMutex);
+                if (enabled && !pureReferenceMode) {
+                    prePureRefSlot = (activeSlot > 0) ? activeSlot : requestedSlot;
+                }
+                pureReferenceMode = enabled;
+                bool canActivateAi = (transferState == TransferState::ConfirmedSdr) || userHdrOverride;
+                if (enabled) {
+                    activeSlot = 0;
+                    slotToApply = 0;
+                } else if (!inPipBypass && canActivateAi) {
+                    slotToApply = prePureRefSlot > 0 ? prePureRefSlot : requestedSlot;
+                    activeSlot = slotToApply;
+                } else {
+                    slotToApply = 0;
+                    activeSlot = 0;
+                }
+            }
+            applyEffectiveAnimeVisualsLocked();
+            sendAnimeJaNaiSlotCommandToMpv(slotToApply);
+        }
+        postUiTask([self = shared_from_this()]() { self->pushAnimeJaNaiStatsToWeb(); });
+    }
+
+    void rebuildAnimeJaNaiFilterLocked(int slot) {
+        if (!sessionConfig.isAnimeJaNai) return;
+        int clamped = std::max(0, std::min(kAnimeJaNaiMaxSlot, slot));
+        int effectiveSlot = clamped;
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            requestedSlot = clamped;
+            if (clamped > 0 && !userHdrOverride && transferState != TransferState::ConfirmedSdr) {
+                effectiveSlot = 0;
+            }
+            if (inPipBypass || pureReferenceMode) {
+                effectiveSlot = 0;
+            }
+            activeSlot = effectiveSlot;
+            ajiFailed = false;
+        }
+        std::string newVf = buildAnimeJaNaiVfSpec(effectiveSlot);
+        // Two separate vf sets matching animejanai_slot.lua:38-58 so mpv constructs a brand-new @aji instance.
+        {
+            std::lock_guard<std::mutex> lock(mpvMutex);
+            if (!mpv) return;
+            setMpvPropertyStringCheckedLocked("vf", "");
+            setMpvPropertyStringCheckedLocked("vf", newVf.c_str());
+            appliedVideoFilter = newVf;
+        }
+        applyEffectiveAnimeVisualsLocked();
+        if (isPaused()) {
+            command({"no-osd", "seek", "0", "exact"});
+        }
+    }
+
+public:
+    void switchAnimeJaNaiSlot(int slot, bool allowHdrOverride) {
+        if (!sessionConfig.isAnimeJaNai) return;
+        int clamped = std::max(0, std::min(kAnimeJaNaiMaxSlot, slot));
+        bool blockedByTransfer = false;
+        TransferState currentTs = TransferState::Unknown;
+        {
+            std::lock_guard<std::mutex> applyLock(visualApplyMutex);
+            bool needRebuild = false;
+            bool pipDeferred = false;
+            {
+                std::lock_guard<std::mutex> lock(animeMutex);
+                if (allowHdrOverride) userHdrOverride = true;
+                requestedSlot = clamped;
+                if (pureReferenceMode) {
+                    pureReferenceMode = false;
+                }
+                currentTs = transferState;
+                if (clamped > 0 && !userHdrOverride && transferState != TransferState::ConfirmedSdr) {
+                    blockedByTransfer = true;
+                    activeSlot = 0;
+                } else if (inPipBypass) {
+                    activeSlot = 0;
+                    pipDeferred = true;
+                } else {
+                    activeSlot = clamped;
+                    needRebuild = ajiFailed;
+                }
+            }
+            // Always reconcile shaders/color (e.g. exiting pureReferenceMode or toggling AI 4:4:4 vs 4:2:0 CfL).
+            applyEffectiveAnimeVisualsLocked();
+            if (!blockedByTransfer && !pipDeferred) {
+                if (needRebuild) {
+                    rebuildAnimeJaNaiFilterLocked(clamped);
+                } else {
+                    sendAnimeJaNaiSlotCommandToMpv(clamped);
+                }
+            }
+        }
+        if (blockedByTransfer) {
+            showWebToast(currentTs == TransferState::HdrBypass
+                ? "HDR source active — AnimeJaNai kept off to prevent clipping"
+                : "Waiting to confirm SDR colorspace before enabling AI");
+        }
+        postUiTask([self = shared_from_this()]() { self->pushAnimeJaNaiStatsToWeb(); });
+    }
+
+    void rebuildAnimeJaNaiFilter(int slot) {
+        if (!sessionConfig.isAnimeJaNai) return;
+        {
+            std::lock_guard<std::mutex> applyLock(visualApplyMutex);
+            rebuildAnimeJaNaiFilterLocked(slot);
+        }
+        postUiTask([self = shared_from_this()]() { self->pushAnimeJaNaiStatsToWeb(); });
+    }
+
+    void setAnimeJaNaiVisualOptions(
+        bool deband,
+        bool staticGrain,
+        bool chromaCleanup,
+        const std::string &shaderStyle,
+        const std::string &colorLook,
+        const std::string &oledSdrMode,
+        int targetPeakNits,
+        const std::string &toneMapper,
+        bool clearPureReference
+    ) {
+        if (!sessionConfig.isAnimeJaNai) return;
+        {
+            std::lock_guard<std::mutex> applyLock(visualApplyMutex);
+            int slotToRestore = -1;
+            {
+                std::lock_guard<std::mutex> lock(animeMutex);
+                sessionConfig.debandEnabled = deband;
+                sessionConfig.staticGrainEnabled = staticGrain;
+                sessionConfig.chromaCleanupEnabled = chromaCleanup;
+                if (!shaderStyle.empty()) sessionConfig.shaderStyle = shaderStyle;
+                if (!colorLook.empty()) sessionConfig.colorLook = colorLook;
+                if (!oledSdrMode.empty()) sessionConfig.oledSdrMode = oledSdrMode;
+                sessionConfig.oledTargetPeakNits = std::max(250, std::min(1500, targetPeakNits));
+                if (!toneMapper.empty()) sessionConfig.hdrExpansionToneMapper = toneMapper;
+                if (clearPureReference && pureReferenceMode) {
+                    pureReferenceMode = false;
+                    bool canActivateAi = (transferState == TransferState::ConfirmedSdr) || userHdrOverride;
+                    if (!inPipBypass && canActivateAi) {
+                        slotToRestore = requestedSlot;
+                        activeSlot = slotToRestore;
+                    }
+                }
+            }
+            applyEffectiveAnimeVisualsLocked();
+            if (slotToRestore >= 0) {
+                sendAnimeJaNaiSlotCommandToMpv(slotToRestore);
+            }
+        }
+        postUiTask([self = shared_from_this()]() { self->pushAnimeJaNaiStatsToWeb(); });
+    }
+
+    void setAnimeJaNaiStatsHudVisible(bool visible) {
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            statsHudVisible = visible;
+        }
+        postUiTask([self = shared_from_this()]() { self->pushAnimeJaNaiStatsToWeb(); });
+    }
+
+    void setAnimeJaNaiDrawerOpen(bool open) {
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            drawerOpen = open;
+        }
+        if (open) {
+            postUiTask([self = shared_from_this()]() { self->pushAnimeJaNaiStatsToWeb(); });
+        }
+    }
+
+    void setAnimeJaNaiPipBypass(bool inPip) {
+        if (!sessionConfig.isAnimeJaNai || !sessionConfig.pipAutoBypass) return;
+        int slotToApply = -1;
+        {
+            std::lock_guard<std::mutex> applyLock(visualApplyMutex);
+            {
+                std::lock_guard<std::mutex> lock(animeMutex);
+                if (inPip == inPipBypass) return;
+                inPipBypass = inPip;
+                if (inPip) {
+                    if (activeSlot != 0) {
+                        activeSlot = 0;
+                        slotToApply = 0;
+                    }
+                } else {
+                    // Restore user's latest requestedSlot on PiP exit (honors switching to Original/slot 0 during PiP).
+                    bool allowed = (transferState == TransferState::ConfirmedSdr || userHdrOverride) && !pureReferenceMode;
+                    int restore = allowed ? requestedSlot : 0;
+                    if (restore != activeSlot) {
+                        activeSlot = restore;
+                        slotToApply = restore;
+                    }
+                }
+            }
+            if (slotToApply >= 0) {
+                applyEffectiveAnimeVisualsLocked();
+                sendAnimeJaNaiSlotCommandToMpv(slotToApply);
+            }
+        }
+        if (slotToApply >= 0) {
+            postUiTask([self = shared_from_this()]() { self->pushAnimeJaNaiStatsToWeb(); });
+        }
+    }
+
+    void pushAnimeJaNaiStateToWeb(const std::string &stateJson) {
+        {
+            std::lock_guard<std::mutex> lock(animeMutex);
+            pendingAnimeStateJson = stateJson;
+        }
+        postUiTask([self = shared_from_this()]() {
+            self->flushPendingAnimeStateIfReady();
+        });
+    }
+
+private:
 
     void drainMpvEvents() {
         while (!stopping.load()) {
@@ -2171,11 +3639,30 @@ private:
             if (event->event_id == MPV_EVENT_LOG_MESSAGE) {
                 const auto *message = static_cast<const mpv_event_log_message *>(event->data);
                 if (message) {
+                    if (sessionConfig.isAnimeJaNai && message->prefix && message->text &&
+                        std::string(message->prefix) == "vf" &&
+                        std::string(message->text).rfind("Disabling filter aji because it has failed", 0) == 0) {
+                        {
+                            std::lock_guard<std::mutex> lock(animeMutex);
+                            ajiFailed = true;
+                            activeSlot = 0;
+                        }
+                        showWebToast("AnimeJaNai filter failed — select a preset to retry");
+                    }
                     sendPlayerLog(message->prefix, message->log_level, message->text);
                 }
             }
+            if (event->event_id == MPV_EVENT_START_FILE) {
+                if (sessionConfig.isAnimeJaNai) {
+                    handleAnimeJaNaiStartFile();
+                }
+            }
             if (event->event_id == MPV_EVENT_VIDEO_RECONFIG) {
-                updateRtxVideoFilter();
+                if (sessionConfig.isAnimeJaNai) {
+                    handleAnimeJaNaiVideoReconfig();
+                } else {
+                    updateRtxVideoFilter();
+                }
             }
             if (event->event_id == MPV_EVENT_END_FILE) {
                 const auto *end = static_cast<const mpv_event_end_file *>(event->data);
@@ -2238,8 +3725,41 @@ private:
         }
     }
 
+    void sendPlayerStringEvent(const std::string &type, const std::string &payload) {
+        if (!eventSink || !stringEventMethod) return;
+        bool didAttach = false;
+        JNIEnv *env = jniEnvDidAttach(&didAttach);
+        if (!env) return;
+
+        jstring eventType = newJavaStringUtf8(env, type);
+        jstring eventPayload = newJavaStringUtf8(env, payload);
+        env->CallVoidMethod(eventSink, stringEventMethod, eventType, eventPayload);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        if (eventType) env->DeleteLocalRef(eventType);
+        if (eventPayload) env->DeleteLocalRef(eventPayload);
+        if (didAttach) {
+            javaVm->DetachCurrentThread();
+        }
+    }
+
     void setMpvOptionStringLocked(const char *name, const char *value) {
-        (void)mpvApi().setOptionString(mpv, name, value);
+        int rc = mpvApi().setOptionString(mpv, name, value);
+        if (rc < 0) {
+            std::string msg = std::string("mpv option failed: ") + name + "=" + (value ? value : "") + " (" + mpvApi().errorText(rc) + ")";
+            OutputDebugStringA((msg + "\n").c_str());
+            sendPlayerLog("nuvio-option", 30, msg.c_str());
+        }
+    }
+
+    void setMpvPropertyStringCheckedLocked(const char *name, const char *value) {
+        int rc = mpvApi().setPropertyString(mpv, name, value);
+        if (rc < 0) {
+            std::string msg = std::string("mpv property failed: ") + name + "=" + (value ? value : "") + " (" + mpvApi().errorText(rc) + ")";
+            OutputDebugStringA((msg + "\n").c_str());
+            sendPlayerLog("nuvio-option", 30, msg.c_str());
+        }
     }
 
     double doubleProperty(const char *name, double fallback) {
@@ -2583,6 +4103,7 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_create(
     jobject eventSinkRef = nullptr;
     jmethodID eventMethod = nullptr;
     jmethodID logMethod = nullptr;
+    jmethodID stringEventMethod = nullptr;
     if (eventSink) {
         eventSinkRef = env->NewGlobalRef(eventSink);
         jclass eventSinkClass = env->GetObjectClass(eventSink);
@@ -2592,6 +4113,11 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_create(
             env->ExceptionClear();
             logMethod = nullptr;
         }
+        stringEventMethod = env->GetMethodID(eventSinkClass, "onPlayerStringEvent", "(Ljava/lang/String;Ljava/lang/String;)V");
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            stringEventMethod = nullptr;
+        }
         env->DeleteLocalRef(eventSinkClass);
         if (!eventMethod) {
             if (eventSinkRef) env->DeleteGlobalRef(eventSinkRef);
@@ -2600,8 +4126,12 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_create(
         }
     }
 
+    std::string consumedSessionConfigJson = std::move(gThreadSessionVideoConfigJson);
+    gThreadSessionVideoConfigJson.clear();
+
     auto player = std::make_shared<WindowsMpvWebPlayer>();
     player->lavfOptions = jstringToUtf8(env, lavfOptions);
+    player->sessionConfig = AnimeJaNaiSessionConfig::fromJson(consumedSessionConfigJson);
     try {
         player->initialize(
             hostHwnd,
@@ -2616,7 +4146,8 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_create(
             nvidiaRtxHdrEnabled == JNI_TRUE,
             eventSinkRef,
             eventMethod,
-            logMethod
+            logMethod,
+            stringEventMethod
         );
     } catch (const std::exception &error) {
         player->shutdown();
@@ -3221,4 +4752,127 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setSubtitleAppeara
         shadowOffset,
         shadowBlur
     );
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setThreadSessionVideoConfig(
+    JNIEnv *env,
+    jobject,
+    jstring configJson
+) {
+    gThreadSessionVideoConfigJson = configJson ? jstringToUtf8(env, configJson) : std::string();
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_queryPreferredNvidiaGpuName(
+    JNIEnv *env,
+    jobject
+) {
+    return newJavaStringUtf8(env, queryPreferredNvidiaGpuNameNative());
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_queryDisplayRefreshHz(
+    JNIEnv *,
+    jobject,
+    jlong windowHwnd
+) {
+    return (jint)queryDisplayRefreshHzNative((HWND)(intptr_t)windowHwnd);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_switchAnimeJaNaiSlot(
+    JNIEnv *,
+    jobject,
+    jlong handle,
+    jint slot,
+    jboolean allowHdrOverride
+) {
+    auto player = playerFromHandle(handle);
+    if (player) player->switchAnimeJaNaiSlot((int)slot, allowHdrOverride == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_rebuildAnimeJaNaiFilter(
+    JNIEnv *,
+    jobject,
+    jlong handle,
+    jint slot
+) {
+    auto player = playerFromHandle(handle);
+    if (player) player->rebuildAnimeJaNaiFilter((int)slot);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setAnimeJaNaiVisualOptions(
+    JNIEnv *env,
+    jobject,
+    jlong handle,
+    jboolean deband,
+    jboolean staticGrain,
+    jboolean chromaCleanup,
+    jstring shaderStyle,
+    jstring colorLook,
+    jstring oledSdrMode,
+    jint targetPeakNits,
+    jstring toneMapper,
+    jboolean clearPureReference
+) {
+    auto player = playerFromHandle(handle);
+    if (!player) return;
+    player->setAnimeJaNaiVisualOptions(
+        deband == JNI_TRUE,
+        staticGrain == JNI_TRUE,
+        chromaCleanup == JNI_TRUE,
+        jstringToUtf8(env, shaderStyle),
+        jstringToUtf8(env, colorLook),
+        jstringToUtf8(env, oledSdrMode),
+        (int)targetPeakNits,
+        jstringToUtf8(env, toneMapper),
+        clearPureReference == JNI_TRUE
+    );
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setAnimeJaNaiStatsHudVisible(
+    JNIEnv *,
+    jobject,
+    jlong handle,
+    jboolean visible
+) {
+    auto player = playerFromHandle(handle);
+    if (player) player->setAnimeJaNaiStatsHudVisible(visible == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setAnimeJaNaiDrawerOpen(
+    JNIEnv *,
+    jobject,
+    jlong handle,
+    jboolean open
+) {
+    auto player = playerFromHandle(handle);
+    if (player) player->setAnimeJaNaiDrawerOpen(open == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setAnimeJaNaiPipBypass(
+    JNIEnv *,
+    jobject,
+    jlong handle,
+    jboolean inPip
+) {
+    auto player = playerFromHandle(handle);
+    if (player) player->setAnimeJaNaiPipBypass(inPip == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_pushAnimeJaNaiStateToWeb(
+    JNIEnv *env,
+    jobject,
+    jlong handle,
+    jstring stateJson
+) {
+    auto player = playerFromHandle(handle);
+    if (player) player->pushAnimeJaNaiStateToWeb(jstringToUtf8(env, stateJson));
 }

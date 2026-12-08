@@ -2,7 +2,10 @@ package com.nuvio.app.features.downloads
 
 import com.nuvio.app.features.player.SubtitleRequestExtras
 import com.nuvio.app.features.player.addonSubtitleRequests
+import com.nuvio.app.features.profiles.MAX_PROFILES
 import com.nuvio.app.features.streams.StreamItem
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,6 +20,12 @@ import org.jetbrains.compose.resources.getString
 
 object DownloadsRepository {
     private const val MaxDownloadAttempts = 3
+
+    private val stateLock = SynchronizedObject()
+    private var cleanupGeneration = 0L
+
+    internal val currentCleanupGeneration: Long
+        get() = synchronized(stateLock) { cleanupGeneration }
 
     private val _uiState = MutableStateFlow(DownloadsUiState())
     val uiState: StateFlow<DownloadsUiState> = _uiState.asStateFlow()
@@ -42,12 +51,73 @@ object DownloadsRepository {
     }
 
     fun clearLocalState() {
-        activeHandles.values.forEach(DownloadsTaskHandle::cancel)
-        activeHandles.clear()
-        hasLoaded = false
-        _hasUnseenCompleted.value = false
-        _uiState.value = DownloadsUiState()
+        val handlesToCancel = synchronized(stateLock) {
+            cleanupGeneration += 1L
+            val snapshot = activeHandles.values.toList()
+            activeHandles.clear()
+            hasLoaded = false
+            _hasUnseenCompleted.value = false
+            _uiState.value = DownloadsUiState()
+            snapshot
+        }
+        handlesToCancel.forEach { handle -> runCatching { handle.cancel() } }
         notifyLiveStatusPlatform()
+    }
+
+    internal fun scrubCompletedDownloadCredentials(item: DownloadItem): DownloadItem = item.copy(
+        sourceUrl = "",
+        sourceHeaders = emptyMap(),
+        sourceResponseHeaders = emptyMap(),
+        subtitleRequests = emptyList(),
+        sourceSubtitles = emptyList(),
+    )
+
+    internal fun scrubStoredDownloadsPayload(payload: String): String? {
+        val trimmed = payload.trim()
+        if (trimmed.isEmpty()) return null
+        val scrubbed = DownloadsCodec.decodeItems(trimmed)
+            .filter { it.status == DownloadStatus.Completed }
+            .map(::scrubCompletedDownloadCredentials)
+        return if (scrubbed.isEmpty()) null else DownloadsCodec.encodeItems(scrubbed)
+    }
+
+    internal fun scrubForAccountSignOut(
+        loadForProfile: (Int) -> String? = DownloadsStorage::loadPayload,
+        saveForProfile: (Int, String) -> Unit = DownloadsStorage::savePayload,
+        removeForProfile: (Int) -> Unit = DownloadsStorage::removePayload,
+    ) {
+        val handlesToCancel = synchronized(stateLock) {
+            cleanupGeneration += 1L
+            val snapshot = activeHandles.values.toList()
+            activeHandles.clear()
+            hasLoaded = false
+            _hasUnseenCompleted.value = false
+            _uiState.value = DownloadsUiState()
+            for (profileId in 1..MAX_PROFILES) {
+                val raw = loadForProfile(profileId) ?: continue
+                val scrubbed = scrubStoredDownloadsPayload(raw)
+                if (scrubbed == null) {
+                    removeForProfile(profileId)
+                } else {
+                    saveForProfile(profileId, scrubbed)
+                }
+            }
+            snapshot
+        }
+        handlesToCancel.forEach { handle -> runCatching { handle.cancel() } }
+        notifyLiveStatusPlatform()
+    }
+
+    internal fun seedInMemoryForTest(
+        items: List<DownloadItem>,
+        handle: Pair<String, DownloadsTaskHandle>? = null,
+    ): Long = synchronized(stateLock) {
+        activeHandles.clear()
+        handle?.let { (id, taskHandle) -> activeHandles[id] = taskHandle }
+        hasLoaded = true
+        _hasUnseenCompleted.value = false
+        _uiState.value = DownloadsUiState(items)
+        cleanupGeneration
     }
 
     fun findPlayableDownloadByVideoId(videoId: String?): DownloadItem? {
@@ -323,12 +393,13 @@ object DownloadsRepository {
     }
 
     private fun startDownload(item: DownloadItem, attempt: Int = 1) {
+        val expectedGeneration = synchronized(stateLock) { cleanupGeneration }
         val request = DownloadPlatformRequest(item)
 
         val handle = DownloadsPlatformDownloader.start(
             request = request,
             onProgress = { downloadedBytes, totalBytes ->
-                mutateItem(item.id) { current ->
+                applyMutationIfGenerationMatches(expectedGeneration, item.id) { current ->
                     if (current.status != DownloadStatus.Downloading) {
                         current
                     } else {
@@ -342,9 +413,8 @@ object DownloadsRepository {
                 }
             },
             onSuccess = { localFileUri, totalBytes ->
-                activeHandles.remove(item.id)
-                mutateItem(item.id) { current ->
-                    if (current.status != DownloadStatus.Downloading) return@mutateItem current
+                applyMutationIfGenerationMatches(expectedGeneration, item.id, removeHandle = true) { current ->
+                    if (current.status != DownloadStatus.Downloading) return@applyMutationIfGenerationMatches current
                     current.copy(
                         status = DownloadStatus.Completed,
                         localFileUri = localFileUri,
@@ -360,13 +430,21 @@ object DownloadsRepository {
                 }
             },
             onFailure = onFailure@ { message ->
-                activeHandles.remove(item.id)
-                val current = _uiState.value.items.firstOrNull { it.id == item.id }
-                if (current?.status == DownloadStatus.Downloading && attempt < MaxDownloadAttempts) {
-                    startDownload(current, attempt + 1)
+                val retryItem = synchronized(stateLock) {
+                    if (cleanupGeneration != expectedGeneration) return@onFailure
+                    activeHandles.remove(item.id)
+                    val current = _uiState.value.items.firstOrNull { it.id == item.id }
+                    if (current?.status == DownloadStatus.Downloading && attempt < MaxDownloadAttempts) {
+                        current
+                    } else {
+                        null
+                    }
+                }
+                if (retryItem != null) {
+                    startDownload(retryItem, attempt + 1)
                     return@onFailure
                 }
-                mutateItem(item.id) { current ->
+                applyMutationIfGenerationMatches(expectedGeneration, item.id, removeHandle = true) { current ->
                     if (current.status != DownloadStatus.Downloading) {
                         current
                     } else {
@@ -379,42 +457,97 @@ object DownloadsRepository {
                 }
             },
             onPaused = {
-                activeHandles.remove(item.id)
-                mutateItem(item.id) { current ->
-                    if (current.status != DownloadStatus.Downloading) return@mutateItem current
+                applyMutationIfGenerationMatches(expectedGeneration, item.id, removeHandle = true) { current ->
+                    if (current.status != DownloadStatus.Downloading) return@applyMutationIfGenerationMatches current
                     current.copy(status = DownloadStatus.Paused, errorMessage = null)
                 }
             },
         )
 
-        activeHandles[item.id] = handle
+        val cancelled = synchronized(stateLock) {
+            if (cleanupGeneration != expectedGeneration) {
+                true
+            } else {
+                activeHandles[item.id] = handle
+                false
+            }
+        }
+        if (cancelled) {
+            runCatching { handle.cancel() }
+        }
+    }
+
+    internal fun applyMutationIfGenerationMatches(
+        expectedGeneration: Long,
+        downloadId: String,
+        removeHandle: Boolean = false,
+        savePayload: (String) -> Unit = DownloadsStorage::savePayload,
+        transform: (DownloadItem) -> DownloadItem,
+    ): Boolean {
+        val didChange = synchronized(stateLock) {
+            if (cleanupGeneration != expectedGeneration) return false
+            if (removeHandle) activeHandles.remove(downloadId)
+            var changed = false
+            val updated = _uiState.value.items.map { item ->
+                if (item.id == downloadId) {
+                    changed = true
+                    transform(item)
+                } else {
+                    item
+                }
+            }
+            if (changed) {
+                publishLocked(updated)
+                savePayload(DownloadsCodec.encodeItems(updated))
+            }
+            changed
+        }
+        if (didChange) {
+            notifyLiveStatusPlatform()
+        }
+        return didChange
     }
 
     private fun mutateItem(downloadId: String, transform: (DownloadItem) -> DownloadItem) {
-        var changed = false
-        val updated = _uiState.value.items.map { item ->
-            if (item.id == downloadId) {
-                changed = true
-                transform(item)
-            } else {
-                item
+        val didChange = synchronized(stateLock) {
+            var changed = false
+            val updated = _uiState.value.items.map { item ->
+                if (item.id == downloadId) {
+                    changed = true
+                    transform(item)
+                } else {
+                    item
+                }
             }
+            if (changed) {
+                publishLocked(updated)
+                persistLocked()
+            }
+            changed
         }
-
-        if (changed) {
-            publish(updated)
-            persist()
+        if (didChange) {
+            notifyLiveStatusPlatform()
         }
     }
 
     private fun replaceItem(item: DownloadItem) {
-        val updated = _uiState.value.items.map { existing ->
-            if (existing.id == item.id) item else existing
+        synchronized(stateLock) {
+            val updated = _uiState.value.items.map { existing ->
+                if (existing.id == item.id) item else existing
+            }
+            publishLocked(updated)
         }
-        publish(updated)
+        notifyLiveStatusPlatform()
     }
 
     private fun publish(items: List<DownloadItem>) {
+        synchronized(stateLock) {
+            publishLocked(items)
+        }
+        notifyLiveStatusPlatform()
+    }
+
+    private fun publishLocked(items: List<DownloadItem>) {
         val previousStatuses = _uiState.value.items.associate { it.id to it.status }
         if (items.any { it.status == DownloadStatus.Completed && previousStatuses[it.id].let { status -> status != null && status != DownloadStatus.Completed } }) {
             _hasUnseenCompleted.value = true
@@ -422,7 +555,6 @@ object DownloadsRepository {
         _uiState.value = DownloadsUiState(
             items = items,
         )
-        notifyLiveStatusPlatform()
     }
 
     private fun notifyLiveStatusPlatform() {
@@ -432,6 +564,12 @@ object DownloadsRepository {
     }
 
     private fun persist() {
+        synchronized(stateLock) {
+            persistLocked()
+        }
+    }
+
+    private fun persistLocked() {
         DownloadsStorage.savePayload(
             DownloadsCodec.encodeItems(_uiState.value.items),
         )
@@ -472,7 +610,7 @@ private data class StoredDownloadsPayload(
     val items: List<DownloadItem> = emptyList(),
 )
 
-private object DownloadsCodec {
+internal object DownloadsCodec {
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true

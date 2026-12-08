@@ -109,6 +109,7 @@ internal fun PlaybackVideoSettings(
                 }
             }
             if (isWindows) {
+                DesktopVideoEnhancementSettingsSection(isTablet = isTablet)
                 SettingsSection(
                     title = stringResource(Res.string.settings_playback_nvidia_rtx_video_section),
                     isTablet = isTablet,

@@ -56,7 +56,10 @@ internal object LibmpvSpotReader : AudioSyncSpotReader {
         NativePlayerBridge.ensureLoaded()
         val directory = NativePlayerBridge.nativeLibraryDirectory
         return when (DesktopHostOs.current) {
-            DesktopHostOs.WINDOWS -> listOfNotNull(directory?.resolve("libmpv-2.dll")?.absolutePath, "libmpv-2.dll")
+            DesktopHostOs.WINDOWS -> listOfNotNull(
+                System.getenv("NUVIO_ANIME_LIBMPV_OVERRIDE")?.takeIf(String::isNotBlank),
+                directory?.resolve("libmpv-2.dll")?.takeIf(File::isFile)?.absolutePath,
+            )
             DesktopHostOs.MACOS -> listOfNotNull(directory?.resolve("libmpv.2.dylib")?.absolutePath, "libmpv.2.dylib")
             DesktopHostOs.LINUX -> listOf("libmpv.so.2", "libmpv.so")
             DesktopHostOs.UNKNOWN -> emptyList()

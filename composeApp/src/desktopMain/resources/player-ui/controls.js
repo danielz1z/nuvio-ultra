@@ -1077,6 +1077,7 @@ const modalByName = {
   submitIntro: submitIntroModal,
   p2pConsent: p2pConsentModal,
   party: partyModal,
+  videoSettings: document.getElementById("animeJaNaiModal"),
 };
 const modalElements = Object.values(modalByName);
 const modalCloseTimers = new Map();
@@ -1131,6 +1132,7 @@ const closePlayerModal = (notifyDismiss = false, animated = true) => {
   }
   if (closingModal === "episodes") onEpisodesModalClosed();
   if (closingModal === "party") onPartyModalClosed();
+  if (closingModal === "videoSettings" && window.animeJaNaiUi) window.animeJaNaiUi.onDrawerVisibilityChanged(false);
   renderChrome();
 };
 
@@ -1141,7 +1143,13 @@ const openPlayerModal = modal => {
     return;
   }
   if (activeModal === "party" && modal !== "party") onPartyModalClosed();
+  if (activeModal === "videoSettings" && modal !== "videoSettings" && window.animeJaNaiUi) {
+    window.animeJaNaiUi.onDrawerVisibilityChanged(false);
+  }
   if (modal === "party" && activeModal !== "party") onPartyModalOpened();
+  if (modal === "videoSettings" && activeModal !== "videoSettings" && window.animeJaNaiUi) {
+    window.animeJaNaiUi.onDrawerVisibilityChanged(true);
+  }
   activeModal = modal;
   if (modal === "submitIntro") {
     const contentKey = state.submitIntroContentKey || "";
@@ -3337,6 +3345,10 @@ document.querySelectorAll("[data-command]").forEach(button => {
       openPlayerModal("submitIntro");
       return;
     }
+    if (command === "videoSettings" && window.animeJaNaiUi) {
+      openPlayerModal("videoSettings");
+      return;
+    }
     if (command === "toggleFullscreen") {
       togglePlayerFullscreen();
       return;
@@ -3360,6 +3372,7 @@ openingOverlay.addEventListener("click", event => {
 });
 
 modalElements.forEach(modal => {
+  if (!modal) return;
   modal.addEventListener("click", event => {
     event.stopPropagation();
     if (modal.classList.contains("player-rail-modal")) {
@@ -3369,6 +3382,13 @@ modalElements.forEach(modal => {
     if (event.target === modal) closePlayerModal(true);
   });
 });
+const animeJaNaiCloseButton = document.getElementById("animeJaNaiCloseButton");
+if (animeJaNaiCloseButton) {
+  animeJaNaiCloseButton.addEventListener("click", event => {
+    event.stopPropagation();
+    closePlayerModal(false);
+  });
+}
 
 subtitleDelayMinus.addEventListener("click", event => {
   event.stopPropagation();

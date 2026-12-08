@@ -10,38 +10,50 @@ import java.util.Locale
 import java.util.Properties
 import kotlin.io.path.exists
 
+internal class DesktopStorageRegistry(
+    val rootDir: Path,
+) {
+    private val stores = mutableMapOf<String, DesktopStorage.Store>()
+
+    fun store(name: String): DesktopStorage.Store = synchronized(stores) {
+        stores.getOrPut(name) {
+            Files.createDirectories(rootDir)
+            DesktopStorage.Store(rootDir.resolve("$name.properties"))
+        }
+    }
+
+    fun wipeStores(names: Iterable<String>) {
+        synchronized(stores) {
+            names.forEach { name ->
+                stores[name]?.clearInMemory()
+                runCatching { Files.deleteIfExists(rootDir.resolve("$name.properties")) }
+            }
+        }
+    }
+}
+
 internal object DesktopStorage {
     private val json = Json { ignoreUnknownKeys = true }
-    private val stores = mutableMapOf<String, Store>()
 
-    val rootDir: Path by lazy {
-        resolveAppDataDir().also { Files.createDirectories(it) }
+    internal val defaultRegistry: DesktopStorageRegistry by lazy {
+        DesktopStorageRegistry(resolveAppDataDir().also { Files.createDirectories(it) })
     }
+
+    val rootDir: Path
+        get() = defaultRegistry.rootDir
 
     val cacheDir: Path by lazy {
         runCatching { resolveCacheDir().also { Files.createDirectories(it) } }
             .getOrElse {
-                Paths.get(System.getProperty("java.io.tmpdir")).resolve("nuvio-cache")
+                Paths.get(System.getProperty("java.io.tmpdir")).resolve("nuvio-ultra-cache")
                     .also { Files.createDirectories(it) }
             }
     }
 
-    fun store(name: String): Store = synchronized(stores) {
-        stores.getOrPut(name) { Store(rootDir.resolve("$name.properties")) }
-    }
+    fun store(name: String): Store = defaultRegistry.store(name)
 
-    fun wipe() {
-        synchronized(stores) {
-            stores.values.forEach(Store::clearInMemory)
-            stores.clear()
-        }
-        if (!rootDir.exists()) return
-        Files.walk(rootDir).use { stream ->
-            stream
-                .sorted(Comparator.reverseOrder())
-                .filter { it != rootDir }
-                .forEach { path -> runCatching { Files.deleteIfExists(path) } }
-        }
+    fun wipeStores(names: Iterable<String>) {
+        defaultRegistry.wipeStores(names)
     }
 
     private fun resolveAppDataDir(): Path {
@@ -51,7 +63,7 @@ internal object DesktopStorage {
             osName.contains("mac") -> userHome.resolve("Library/Application Support/Nuvio")
             osName.contains("win") -> {
                 val appData = System.getenv("APPDATA")?.takeIf { it.isNotBlank() }
-                (appData?.let(Paths::get) ?: userHome.resolve("AppData/Roaming")).resolve("Nuvio")
+                (appData?.let(Paths::get) ?: userHome.resolve("AppData/Roaming")).resolve("NuvioUltra")
             }
             else -> {
                 val xdgConfig = System.getenv("XDG_CONFIG_HOME")?.takeIf { it.isNotBlank() }
@@ -67,7 +79,7 @@ internal object DesktopStorage {
             osName.contains("mac") -> userHome.resolve("Library/Caches/Nuvio")
             osName.contains("win") -> {
                 val localAppData = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }
-                (localAppData?.let(Paths::get) ?: userHome.resolve("AppData/Local")).resolve("Nuvio/Cache")
+                (localAppData?.let(Paths::get) ?: userHome.resolve("AppData/Local")).resolve("NuvioUltra/Cache")
             }
             else -> {
                 val xdgCache = System.getenv("XDG_CACHE_HOME")?.takeIf { it.isNotBlank() }

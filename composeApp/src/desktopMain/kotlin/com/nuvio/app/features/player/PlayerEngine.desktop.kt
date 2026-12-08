@@ -32,10 +32,24 @@ import androidx.compose.ui.unit.dp
 import com.nuvio.app.core.ui.AppPresenceState
 import com.nuvio.app.core.ui.LocalNuvioPlatformDensity
 import com.nuvio.app.core.ui.PresenceSnapshot
+import com.nuvio.app.features.player.desktop.AwtNativeViewResolver
 import com.nuvio.app.features.player.desktop.DesktopHostOs
 import com.nuvio.app.features.player.desktop.DesktopPlayerPictureInPicture
 import com.nuvio.app.features.player.desktop.NativePlayerController
 import com.nuvio.app.features.player.desktop.NativePlayerHost
+import com.nuvio.app.features.player.desktop.animejanai.ANIME_JANAI_CUSTOM_SLOT
+import com.nuvio.app.features.player.desktop.animejanai.ANIME_JANAI_MAX_SLOT
+import com.nuvio.app.features.player.desktop.animejanai.AnimeJaNaiAiEngine
+import com.nuvio.app.features.player.desktop.animejanai.AnimeJaNaiConfigGenerator
+import com.nuvio.app.features.player.desktop.animejanai.AnimeJaNaiDetector
+import com.nuvio.app.features.player.desktop.animejanai.AnimeJaNaiOledSdrMode
+import com.nuvio.app.features.player.desktop.animejanai.AnimeJaNaiRouteDecision
+import com.nuvio.app.features.player.desktop.animejanai.AnimeJaNaiRuntimeInstaller
+import com.nuvio.app.features.player.desktop.animejanai.AnimeJaNaiRuntimeProbe
+import com.nuvio.app.features.player.desktop.animejanai.AnimeJaNaiSessionCoordinator
+import com.nuvio.app.features.player.desktop.animejanai.AnimeJaNaiSettingsRepository
+import com.nuvio.app.features.player.desktop.animejanai.AnimeJaNaiSettingsState
+import com.nuvio.app.features.player.desktop.animejanai.DesktopVideoPipeline
 import com.nuvio.app.features.player.desktop.desktopFullscreenChanges
 import com.nuvio.app.features.audiosync.createDesktopAudioSyncFallback
 import com.nuvio.app.features.autosync.AutoSyncMpvCoordinator
@@ -184,6 +198,39 @@ private fun NativePlayerSurface(
     val nvidiaRtxSuperResolutionEnabled = playerSettings.nvidiaRtxSuperResolutionEnabled
     val nvidiaRtxHdrEnabled = playerSettings.nvidiaRtxHdrEnabled
 
+    val desktopAnimeContext = LocalDesktopAnimeContext.current
+    val latestDesktopAnimeContext = rememberUpdatedState(desktopAnimeContext)
+    val animeSettings by AnimeJaNaiSettingsRepository.state.collectAsState()
+    val latestAnimeSettings = rememberUpdatedState(animeSettings)
+    val runtimeStatus = remember { mutableStateOf(AnimeJaNaiRuntimeProbe.probe()) }
+    val lastAppliedAnimeSettings = remember { mutableStateOf<AnimeJaNaiSettingsState?>(null) }
+    val manualPipelineOverride = remember(sourceUrl, playbackHeaders, clearKeys) {
+        mutableStateOf<DesktopVideoPipeline?>(null)
+    }
+    val lockedRouteDecision = remember(sourceUrl, playbackHeaders, clearKeys) {
+        mutableStateOf<AnimeJaNaiRouteDecision?>(null)
+    }
+    val pipelineSwitchGeneration = remember(sourceUrl, playbackHeaders, clearKeys) {
+        mutableStateOf(0)
+    }
+    val pipelineSwitchResumePositionMs = remember(sourceUrl, playbackHeaders, clearKeys) {
+        mutableStateOf<Long?>(null)
+    }
+    val pipelineSwitchPlayWhenReady = remember(sourceUrl, playbackHeaders, clearKeys) {
+        mutableStateOf<Boolean?>(null)
+    }
+    val requestMidPlaybackPipelineSwitch: (DesktopVideoPipeline) -> Unit = { target ->
+        if (lockedRouteDecision.value?.pipeline != target) {
+            latestDesktopAnimeContext.value?.onRequestStatePreservingReload?.invoke {}
+            val captured = controller.prepareForMidPlaybackPipelineSwitch()
+            pipelineSwitchResumePositionMs.value = captured.positionMs.takeIf { it > 0L }
+            pipelineSwitchPlayWhenReady.value = !captured.paused
+            manualPipelineOverride.value = target
+            lockedRouteDecision.value = AnimeJaNaiRouteDecision(target, "Manual session switch")
+            pipelineSwitchGeneration.value += 1
+        }
+    }
+
     SideEffect {
         onControllerReady(readyController)
     }
@@ -218,6 +265,21 @@ private fun NativePlayerSurface(
             onScrubChange = { positionMs -> latestOnPlayerControlsScrubChange.value(positionMs) },
             onScrubFinished = { positionMs -> latestOnPlayerControlsScrubFinished.value(positionMs) },
         )
+        controller.setStringEventCallback { type, payload ->
+            AnimeJaNaiSessionCoordinator.handleNativeStringEvent(
+                type = type,
+                payload = payload,
+                controller = controller,
+                runtimeStatus = runtimeStatus.value,
+                context = latestDesktopAnimeContext.value,
+                onRequestPipelineSwitch = requestMidPlaybackPipelineSwitch,
+                onRuntimeInstalled = {
+                    val hostHwnd = runCatching { AwtNativeViewResolver.resolveNativeViewPointer(host) }.getOrDefault(0L)
+                    runtimeStatus.value = AnimeJaNaiRuntimeProbe.probe(hostHwnd)
+                },
+            )
+            lastAppliedAnimeSettings.value = AnimeJaNaiSettingsRepository.state.value
+        }
     }
 
     DisposableEffect(controller, sourceAvailable, sourceUrl, playbackHeaders, clearKeys) {
@@ -249,26 +311,157 @@ private fun NativePlayerSurface(
         hostFirstFullSizePaintComplete.value,
         initialPositionMs,
         initialPositionRequestKey,
+        pipelineSwitchGeneration.value,
     ) {
         if (!sourceAvailable || !hostFirstFullSizePaintComplete.value) {
             return@LaunchedEffect
         }
         delay(16L)
+
+        if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
+            val hostHwnd = runCatching { AwtNativeViewResolver.resolveNativeViewPointer(host) }.getOrDefault(0L)
+            if (hostHwnd != 0L) {
+                runtimeStatus.value = AnimeJaNaiRuntimeProbe.probe(hostHwnd)
+            }
+        }
+        val currentRuntime = runtimeStatus.value
+
+        // Single locked initial routing decision before first attach (at most 250ms wait on cache miss for tt... IDs).
+        var decision = lockedRouteDecision.value
+        if (decision == null && DesktopHostOs.current == DesktopHostOs.WINDOWS) {
+            val smokePipelineEnv = System.getenv("NUVIO_ANIME_SMOKE_PIPELINE")?.takeIf(String::isNotBlank)
+            if (smokePipelineEnv != null) {
+                decision = AnimeJaNaiRouteDecision(
+                    pipeline = DesktopVideoPipeline.fromWire(smokePipelineEnv),
+                    reason = "Smoke override",
+                )
+            } else {
+                val initialCtx = latestDesktopAnimeContext.value
+                val needsShortMetaWait = initialCtx != null &&
+                    initialCtx.genres.isEmpty() &&
+                    (initialCtx.parentMetaId?.startsWith("tt", ignoreCase = true) == true ||
+                        initialCtx.videoId?.startsWith("tt", ignoreCase = true) == true)
+                if (needsShortMetaWait) {
+                    val waitEnd = System.currentTimeMillis() + 250L
+                    while (System.currentTimeMillis() < waitEnd &&
+                        latestDesktopAnimeContext.value?.genres.orEmpty().isEmpty()
+                    ) {
+                        delay(25L)
+                    }
+                }
+                decision = AnimeJaNaiDetector.resolvePipeline(
+                    settings = latestAnimeSettings.value,
+                    runtimeReady = currentRuntime.ready,
+                    context = latestDesktopAnimeContext.value,
+                    manualSessionOverride = manualPipelineOverride.value,
+                )
+            }
+            lockedRouteDecision.value = decision
+        }
+        val activeDecision = decision ?: AnimeJaNaiRouteDecision(DesktopVideoPipeline.STANDARD_RTX, "Non-Windows desktop")
+
+        val sessionConfigJson = if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
+            val baseSettings = latestAnimeSettings.value
+            val smokeSlot = System.getenv("NUVIO_ANIME_SMOKE_SLOT")?.toIntOrNull()?.coerceIn(0, ANIME_JANAI_MAX_SLOT)
+            val smokeOledMode = System.getenv("NUVIO_ANIME_SMOKE_OLED_MODE")?.takeIf(String::isNotBlank)
+            val smokeHud = System.getenv("NUVIO_ANIME_SMOKE_HUD")?.toBooleanStrictOrNull()
+            val effectiveSettings = baseSettings.copy(
+                defaultSlot = smokeSlot ?: baseSettings.resolvedSlot(),
+                oledSdrMode = smokeOledMode?.let(AnimeJaNaiOledSdrMode::fromWire) ?: baseSettings.oledSdrMode,
+                statsHudVisible = smokeHud ?: baseSettings.statsHudVisible,
+            )
+            if (activeDecision.pipeline == DesktopVideoPipeline.ANIME_JANAI && currentRuntime.ready) {
+                withContext(Dispatchers.IO) {
+                    AnimeJaNaiConfigGenerator.writeConfig(effectiveSettings, currentRuntime)
+                }
+            }
+            val stateJson = AnimeJaNaiSessionCoordinator.buildWebStateJson(
+                settings = effectiveSettings,
+                runtimeStatus = currentRuntime,
+                decision = activeDecision,
+                context = latestDesktopAnimeContext.value,
+            )
+            controller.pushAnimeJaNaiStateToWeb(stateJson)
+            lastAppliedAnimeSettings.value = baseSettings
+            currentRuntime.toSessionConfig(
+                pipeline = activeDecision.pipeline,
+                settings = effectiveSettings,
+                slotOverride = smokeSlot,
+            ).toJson()
+        } else {
+            null
+        }
+
+        val effectivePositionMs = pipelineSwitchResumePositionMs.value ?: initialPositionMs
+        val effectivePlayWhenReady = pipelineSwitchPlayWhenReady.value ?: playWhenReady
+        pipelineSwitchResumePositionMs.value = null
+        pipelineSwitchPlayWhenReady.value = null
+
         controller.attach(
             sourceUrl = sourceUrl,
             sourceHeaders = playbackHeaders,
             lavfOptions = clearKeys?.let(::clearKeyLavfOptions).orEmpty(),
-            playWhenReady = playWhenReady,
-            initialPositionMs = initialPositionMs,
+            playWhenReady = effectivePlayWhenReady,
+            initialPositionMs = effectivePositionMs,
             decoderPriority = decoderPriority,
             nvidiaRtxSuperResolutionEnabled = nvidiaRtxSuperResolutionEnabled,
             nvidiaRtxHdrEnabled = nvidiaRtxHdrEnabled,
+            desktopVideoSessionConfigJson = sessionConfigJson,
             onError = { message -> latestOnError.value(message) },
         )
         initialPositionRequestKey?.let { key ->
-            latestOnInitialPositionHandled.value(key, initialPositionMs > 0L)
+            latestOnInitialPositionHandled.value(key, effectivePositionMs > 0L)
         }
         onControllerReady(readyController)
+    }
+
+    val animeInstallState by AnimeJaNaiRuntimeInstaller.state.collectAsState()
+
+    LaunchedEffect(
+        controller,
+        animeSettings,
+        lockedRouteDecision.value,
+        desktopAnimeContext?.seriesKey,
+        runtimeStatus.value,
+        animeInstallState,
+    ) {
+        if (DesktopHostOs.current != DesktopHostOs.WINDOWS) return@LaunchedEffect
+        val activeDecision = lockedRouteDecision.value ?: return@LaunchedEffect
+        val currentRuntime = runtimeStatus.value
+        val stateJson = AnimeJaNaiSessionCoordinator.buildWebStateJson(
+            settings = animeSettings,
+            runtimeStatus = currentRuntime,
+            decision = activeDecision,
+            context = desktopAnimeContext,
+            installState = animeInstallState,
+        )
+        controller.pushAnimeJaNaiStateToWeb(stateJson)
+        val prevApplied = lastAppliedAnimeSettings.value
+        if (activeDecision.pipeline == DesktopVideoPipeline.ANIME_JANAI &&
+            prevApplied != null &&
+            prevApplied != animeSettings
+        ) {
+            lastAppliedAnimeSettings.value = animeSettings
+            AnimeJaNaiSessionCoordinator.applyVisualOptionsToController(
+                controller = controller,
+                s = animeSettings,
+                clearPureReference = false,
+            )
+            val customSlotChanged = animeSettings.aiEngine == AnimeJaNaiAiEngine.CUSTOM && (
+                prevApplied.customModel != animeSettings.customModel ||
+                    prevApplied.customTemporalFix != animeSettings.customTemporalFix ||
+                    prevApplied.customRifeFactor != animeSettings.customRifeFactor ||
+                    prevApplied.sdTwoStageUpscale != animeSettings.sdTwoStageUpscale
+                )
+            if (customSlotChanged) {
+                withContext(Dispatchers.IO) {
+                    AnimeJaNaiConfigGenerator.writeConfig(animeSettings, currentRuntime)
+                }
+                controller.rebuildAnimeJaNaiFilter(ANIME_JANAI_CUSTOM_SLOT)
+            } else if (prevApplied.resolvedSlot() != animeSettings.resolvedSlot()) {
+                controller.switchAnimeJaNaiSlot(animeSettings.resolvedSlot(), allowHdrOverride = false)
+            }
+        }
     }
 
     LaunchedEffect(controller, sourceAvailable, playWhenReady) {
@@ -332,12 +525,14 @@ private fun NativePlayerSurface(
 
     LaunchedEffect(controller) {
         while (true) {
-            if (!controller.isReleasing) {
+            if (!controller.isReleasing && !controller.isSwitchingPipeline) {
                 val (snapshot, paused) = withContext(Dispatchers.IO) {
                     controller.snapshot() to controller.isPausedForMediaControls()
                 }
-                onSnapshot(snapshot)
-                mprisPlayer?.setPlaying(!paused)
+                if (!controller.isSwitchingPipeline) {
+                    onSnapshot(snapshot)
+                    mprisPlayer?.setPlaying(!paused)
+                }
             }
             delay(250L)
         }

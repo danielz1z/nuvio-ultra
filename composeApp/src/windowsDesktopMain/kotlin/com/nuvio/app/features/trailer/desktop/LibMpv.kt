@@ -50,15 +50,15 @@ internal interface LibMpv : Library {
         val instance: LibMpv? by lazy(::load)
 
         private fun load(): LibMpv? {
+            runCatching { NativePlayerBridge.ensureLoaded() }
             val bundled = runCatching { NativePlayerBridge.nativeLibraryDirectory }
                 .getOrNull()
                 ?.resolve("libmpv-2.dll")
                 ?.takeIf(File::isFile)
                 ?.absolutePath
             val candidates = listOfNotNull(
-                System.getenv("NUVIO_LIBMPV_PATH")?.takeIf(String::isNotBlank),
+                System.getenv("NUVIO_ANIME_LIBMPV_OVERRIDE")?.takeIf(String::isNotBlank),
                 bundled,
-                "libmpv-2",
             )
             val options = mapOf(Library.OPTION_STRING_ENCODING to "UTF-8")
             for (candidate in candidates) {
