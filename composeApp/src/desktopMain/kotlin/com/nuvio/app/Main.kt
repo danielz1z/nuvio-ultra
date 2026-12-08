@@ -52,6 +52,8 @@ import com.nuvio.app.features.settings.AppIconRepository
 import com.nuvio.app.features.settings.applyDesktopRendererPreference
 import com.nuvio.app.features.settings.transparentPreviewResource
 import java.awt.Desktop
+import java.awt.RenderingHints
+import java.awt.image.BufferedImage
 import javax.imageio.ImageIO
 import java.awt.Color as AwtColor
 import javax.swing.JComponent
@@ -167,7 +169,7 @@ fun main(args: Array<String>) {
                         ImageIO.read(stream)
                     }
                 }.getOrNull()?.let { image ->
-                    window.iconImages = listOf(image)
+                    window.iconImages = buildCrispWindowIcons(image)
                 }
             }
 
@@ -404,3 +406,42 @@ private fun handleDesktopLaunchArgs(args: Array<String>) {
 private fun isDesktopAppUrl(value: String): Boolean =
     value.startsWith("nuvio://", ignoreCase = true) ||
         value.startsWith("stremio://", ignoreCase = true)
+
+private fun buildCrispWindowIcons(source: BufferedImage): List<BufferedImage> {
+    val sizes = intArrayOf(16, 20, 24, 32, 48, 64, 128, 256)
+    return sizes.map { target ->
+        if (source.width == target && source.height == target) {
+            source
+        } else {
+            var current = source
+            var w = source.width
+            var h = source.height
+            while (w / 2 >= target && h / 2 >= target) {
+                w = maxOf(target, w / 2)
+                h = maxOf(target, h / 2)
+                val step = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+                step.createGraphics().apply {
+                    setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC)
+                    setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
+                    setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                    drawImage(current, 0, 0, w, h, null)
+                    dispose()
+                }
+                current = step
+            }
+            if (w == target && h == target) {
+                current
+            } else {
+                BufferedImage(target, target, BufferedImage.TYPE_INT_ARGB).also { scaled ->
+                    scaled.createGraphics().apply {
+                        setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC)
+                        setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
+                        setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                        drawImage(current, 0, 0, target, target, null)
+                        dispose()
+                    }
+                }
+            }
+        }
+    }
+}
