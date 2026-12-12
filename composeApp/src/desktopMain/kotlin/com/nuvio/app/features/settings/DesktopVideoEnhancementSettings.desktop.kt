@@ -78,7 +78,7 @@ internal actual fun DesktopVideoEnhancementSettingsSection(isTablet: Boolean) {
         !gpuCaps.isNvidia -> gpuCaps.kernelSummary
         installState.phase == AnimeJaNaiInstallPhase.INSTALLING -> installState.message
         installState.phase == AnimeJaNaiInstallPhase.FAILED -> "Install failed: ${installState.errorMessage.orEmpty()}"
-        else -> "Not installed yet — click below to download (~240 MB, verified automatically)"
+        else -> "Not installed yet — click below to download (~320 MB, verified automatically)"
     }
     val currentLook = settings.activeLookPreset
     val lookDescription = if (currentLook != null) {
@@ -88,7 +88,7 @@ internal actual fun DesktopVideoEnhancementSettingsSection(isTablet: Boolean) {
     }
 
     SettingsSection(
-        title = "AnimeJaNai Ultra (RTX 4K AI Upscaling)",
+        title = "AnimeJaNai Ultra (RTX 6K/4K AI Upscaling)",
         isTablet = isTablet,
     ) {
         SettingsGroup(isTablet = isTablet) {
@@ -99,18 +99,21 @@ internal actual fun DesktopVideoEnhancementSettingsSection(isTablet: Boolean) {
                 isTablet = isTablet,
                 onClick = {},
             )
-            if (gpuCaps.isNvidia && (!runtime.ready || installState.phase == AnimeJaNaiInstallPhase.INSTALLING)) {
+            if (gpuCaps.isNvidia && (!runtime.ready || !runtime.hasApisrModel || !runtime.hasIllusDenoiseModel || installState.phase == AnimeJaNaiInstallPhase.INSTALLING)) {
                 SettingsGroupDivider(isTablet = isTablet)
                 val isInstalling = installState.phase == AnimeJaNaiInstallPhase.INSTALLING
+                val isUpgrade = runtime.ready && (!runtime.hasApisrModel || !runtime.hasIllusDenoiseModel)
                 val actionTitle = when {
                     isInstalling -> "Installing AI Upscaling Engine (${(installState.progress * 100).toInt()}%)"
                     installState.phase == AnimeJaNaiInstallPhase.FAILED -> "Retry AI Upscaling Engine Install"
-                    else -> "Install AI Upscaling Engine (~240 MB)"
+                    isUpgrade -> "Download 6K Remaster Models (~80 MB)"
+                    else -> "Install AI Upscaling Engine (~320 MB)"
                 }
                 val actionDesc = when {
                     isInstalling -> installState.message
                     installState.phase == AnimeJaNaiInstallPhase.FAILED -> installState.errorMessage ?: "Click to try again"
-                    else -> "Downloads official CUDA inference engine, V3.1 neural models, and RIFE motion models automatically"
+                    isUpgrade -> "Adds APISR Deep Remaster 6K & IllustrationJaNai V3 Denoise 6K models"
+                    else -> "Downloads verified CUDA inference engine, 4K/6K neural models, and RIFE motion models automatically"
                 }
                 SettingsNavigationRow(
                     title = actionTitle,
@@ -395,13 +398,12 @@ internal actual fun DesktopVideoEnhancementSettingsSection(isTablet: Boolean) {
         DialogSurface(onDismissRequest = { showPeakNitsDialog = false }, title = "HDR Boost Brightness Ceiling") {
             Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(
-                    300 to "Gentle highlight lift — closest to SDR paper white",
-                    350 to "Subtle highlight lift — very calm whites",
-                    400 to "Recommended · Safe for True Black 400 OLEDs",
-                    450 to "Balanced OLED glow without clipping skies",
-                    600 to "Brighter highlights (for Peak 1000 monitors)",
-                    800 to "Strong HDR stretch (can look bright on white scenes)",
-                    1000 to "Maximum Peak 1000 expansion",
+                    350 to "Gentle specular lift — very calm highlights",
+                    450 to "True Black 400 OLED — comfortable specular glow",
+                    550 to "Recommended · Balanced highlight-only OLED HDR",
+                    700 to "Vivid speculars for bright OLED monitors",
+                    850 to "High Peak OLED highlight stretch",
+                    1000 to "Maximum Peak 1000 specular range",
                 ).forEach { (nits, desc) ->
                     DialogOption(
                         text = "$nits nits",

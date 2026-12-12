@@ -53,6 +53,9 @@ internal data class AnimeJaNaiRuntimeStatus(
     val preferredNvidiaGpu: String,
     val displayRefreshHz: Int,
     val hasTemporalFixS2: Boolean = false,
+    val hasTemporalFixS3: Boolean = false,
+    val hasApisrModel: Boolean = false,
+    val hasIllusDenoiseModel: Boolean = false,
 ) {
     val gpuCapabilities: AnimeJaNaiGpuCapabilities
         get() = AnimeJaNaiGpuCapabilities.fromGpuName(preferredNvidiaGpu)
@@ -103,6 +106,12 @@ internal object AnimeJaNaiRuntimeProbe {
 
     private val BUNDLED_SHADER_FILES = listOf(
         "CfL_Prediction.glsl",
+        "Nuvio_SculptDepth_4K.glsl",
+        "Nuvio_CinemaGlow_4K.glsl",
+        "Nuvio_OKLab_CinemaOLED_4K.glsl",
+        "Nuvio_OKLab_VividOLED_4K.glsl",
+        "Nuvio_SpecularHDR_OLED.glsl",
+        "ArtCNN_C4F32_DN.glsl",
         "Nuvio_NLMeans_4K.glsl",
         "Nuvio_Clamp_Highlights_4K.glsl",
         "Nuvio_Thin_Clean_HQ.glsl",
@@ -176,6 +185,9 @@ internal object AnimeJaNaiRuntimeProbe {
         val gpuCaps = AnimeJaNaiGpuCapabilities.fromGpuName(gpuName)
         val refreshHz = queryDisplayRefreshHz(windowHwnd)
         val hasTfixS2 = AnimeJaNaiTemporalFix.S2.modelName?.let { File(modelDir, "$it.onnx").isFile } ?: false
+        val hasTfixS3 = AnimeJaNaiTemporalFix.S3.modelName?.let { File(modelDir, "$it.onnx").isFile } ?: false
+        val hasApisr = File(modelDir, "${AnimeJaNaiUpscaleModel.APISR_2X.modelName}.onnx").isFile
+        val hasIllusDenoise = File(modelDir, "${AnimeJaNaiUpscaleModel.ILLUS_V3_DENOISE.modelName}.onnx").isFile
 
         val missing = buildList {
             if (DesktopHostOs.current != DesktopHostOs.WINDOWS) {
@@ -187,7 +199,7 @@ internal object AnimeJaNaiRuntimeProbe {
                 if (!ajiLib.isFile) add("aji.dll")
                 if (!ajiCuda.isFile) add("aji_cuda.dll")
                 if (!cudart.isFile) add("cudart64_13.dll")
-                for (model in AnimeJaNaiUpscaleModel.entries) {
+                for (model in AnimeJaNaiUpscaleModel.CORE_REQUIRED_MODELS) {
                     if (!File(modelDir, "${model.modelName}.onnx").isFile) {
                         add("${model.label} ONNX model")
                     }
@@ -221,6 +233,9 @@ internal object AnimeJaNaiRuntimeProbe {
             preferredNvidiaGpu = gpuName,
             displayRefreshHz = refreshHz,
             hasTemporalFixS2 = hasTfixS2,
+            hasTemporalFixS3 = hasTfixS3,
+            hasApisrModel = hasApisr,
+            hasIllusDenoiseModel = hasIllusDenoise,
         )
     }
 

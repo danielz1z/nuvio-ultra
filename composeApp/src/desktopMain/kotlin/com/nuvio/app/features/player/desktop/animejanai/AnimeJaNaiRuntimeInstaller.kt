@@ -56,6 +56,20 @@ internal object AnimeJaNaiRuntimeInstaller {
     private const val RAW_ONNX_BASE =
         "https://raw.githubusercontent.com/the-database/mpv-AnimeJaNai/$ANIME_JANAI_REPO_COMMIT/BuildMpvUpscale2xAnimeJaNai/mpv-upscale-2x_animejanai/animejanai/onnx"
 
+    private const val APISR_MODEL_FILE = "2x_APISR_RRDB_GAN_fp16.onnx"
+    private const val APISR_MODEL_URL =
+        "https://huggingface.co/Xenova/2x_APISR_RRDB_GAN_generator-onnx/resolve/main/onnx/model_fp16.onnx"
+    internal const val APISR_MODEL_SHA256 =
+        "658eb8808a80e4904f1e3c6845b1917cf1e88b6a0594e2013b583741a6f8aa79"
+
+    private const val ILLUS_DENOISE_MODEL_FILE = "2x_IllustrationJaNai_V3denoise_SPAN_S_30k_fp16.onnx"
+    private const val ILLUS_DENOISE_ZIP_URL =
+        "https://github.com/the-database/MangaJaNai/releases/download/3.0.0/IllustrationJaNai_V3denoise_onnx.zip"
+    private const val ILLUS_DENOISE_ZIP_SHA256 =
+        "86d393d5c55a7ac0df986cd42e79a0351ecf89b370752f79d4fd0a9cf3f2aa58"
+    internal const val ILLUS_DENOISE_MODEL_SHA256 =
+        "cd0344ebae36281206827954b730e0f944ce961dbbe059a41a083014f3e7c03a"
+
     internal val PINNED_ONNX_MODELS: Map<String, String> = linkedMapOf(
         "2x_AnimeJaNai_HD_V3.1_Balanced_SPANF3_b8f64_unshuffle_fp16.onnx" to
             "b308e93c3dda3c4f9f968295b2b7b8d1c0583a711bca53a08d51134d9d1cbd5c",
@@ -73,6 +87,11 @@ internal object AnimeJaNaiRuntimeInstaller {
             "9d6c7f6f3d63ebe5b4db0d715f9760c949d7dc1fe8142fce48ccfedcca62a477",
         "temporalfix_s3_v1_op18_fp16.onnx" to
             "671aa090c89fa048dd3051551fe34f081291a902713831afedafa17fb7dda333",
+    )
+
+    internal val PINNED_EXTRA_MODELS: Map<String, String> = linkedMapOf(
+        APISR_MODEL_FILE to APISR_MODEL_SHA256,
+        ILLUS_DENOISE_MODEL_FILE to ILLUS_DENOISE_MODEL_SHA256,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -177,9 +196,9 @@ internal object AnimeJaNaiRuntimeInstaller {
                 publishInstalling("CUDA runtime already installed", 0.35f)
             }
 
-            // Stage 3: AnimeJaNai V3.1 + SD + TemporalFix ONNX models (0.35 -> 0.65)
+            // Stage 3: AnimeJaNai V3.1 + SD + TemporalFix + 6K Remaster ONNX models (0.35 -> 0.68)
             val modelEntries = PINNED_ONNX_MODELS.entries.toList()
-            val perModelSpan = 0.30f / modelEntries.size.coerceAtLeast(1)
+            val perModelSpan = 0.22f / modelEntries.size.coerceAtLeast(1)
             modelEntries.forEachIndexed { idx, (fileName, expectedHash) ->
                 val dest = File(onnxDir, fileName)
                 val base = 0.35f + idx * perModelSpan
@@ -197,7 +216,51 @@ internal object AnimeJaNaiRuntimeInstaller {
                 }
             }
 
-            // Stage 4: RIFE v4.26 Heavy motion models (0.65 -> 0.96)
+            // Stage 3b: APISR Deep Remaster + IllustrationJaNai V3 Denoise 6K models (0.57 -> 0.68)
+            val apisrDest = File(onnxDir, APISR_MODEL_FILE)
+            if (apisrDest.isFile && sha256Hex(apisrDest).equals(APISR_MODEL_SHA256, ignoreCase = true)) {
+                publishInstalling("Verified Deep Remaster 6K model", 0.61f)
+            } else {
+                downloadAndVerify(
+                    url = APISR_MODEL_URL,
+                    dest = apisrDest,
+                    expectedSha256 = APISR_MODEL_SHA256,
+                    label = "Downloading Deep Remaster 6K model",
+                    baseProgress = 0.57f,
+                    spanProgress = 0.04f,
+                )
+            }
+
+            val illusDest = File(onnxDir, ILLUS_DENOISE_MODEL_FILE)
+            if (illusDest.isFile && sha256Hex(illusDest).equals(ILLUS_DENOISE_MODEL_SHA256, ignoreCase = true)) {
+                publishInstalling("Verified Eye Candy 6K model", 0.68f)
+            } else {
+                val illusZip = File(tempDir, "IllustrationJaNai_V3denoise_onnx.zip")
+                downloadAndVerify(
+                    url = ILLUS_DENOISE_ZIP_URL,
+                    dest = illusZip,
+                    expectedSha256 = ILLUS_DENOISE_ZIP_SHA256,
+                    label = "Downloading Eye Candy 6K model",
+                    baseProgress = 0.61f,
+                    spanProgress = 0.06f,
+                )
+                publishInstalling("Extracting Eye Candy 6K model...", 0.67f)
+                extractZipMatching(illusZip, onnxDir) { entryName ->
+                    val leaf = entryName.substringAfterLast('/')
+                    if (leaf.contains("SPAN_S_30k_fp16", ignoreCase = true) && leaf.endsWith(".onnx", ignoreCase = true)) {
+                        ILLUS_DENOISE_MODEL_FILE
+                    } else {
+                        null
+                    }
+                }
+                illusZip.delete()
+                if (!illusDest.isFile || !sha256Hex(illusDest).equals(ILLUS_DENOISE_MODEL_SHA256, ignoreCase = true)) {
+                    illusDest.delete()
+                    error("Eye Candy 6K model extraction integrity check failed")
+                }
+            }
+
+            // Stage 4: RIFE v4.26 Heavy motion models (0.68 -> 0.96)
             if (!File(rifeDir, "rife_v4.26_heavy.onnx").isFile) {
                 val rifeArchive = File(tempDir, RIFE_ASSET)
                 downloadAndVerify(
@@ -205,8 +268,8 @@ internal object AnimeJaNaiRuntimeInstaller {
                     dest = rifeArchive,
                     expectedSha256 = RIFE_SHA256,
                     label = "Downloading RIFE motion models",
-                    baseProgress = 0.65f,
-                    spanProgress = 0.25f,
+                    baseProgress = 0.68f,
+                    spanProgress = 0.22f,
                 )
                 publishInstalling("Extracting RIFE motion models...", 0.92f)
                 extractArchiveWithWindowsTar(rifeArchive, rifeDir)

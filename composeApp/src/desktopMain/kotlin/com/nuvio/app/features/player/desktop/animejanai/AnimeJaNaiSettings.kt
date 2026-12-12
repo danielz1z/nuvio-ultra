@@ -9,9 +9,12 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
-internal const val ANIME_JANAI_MAX_SLOT = 13
+internal const val ANIME_JANAI_MAX_SLOT = 16
 internal const val ANIME_JANAI_CUSTOM_SLOT = 12
 internal const val ANIME_JANAI_SUPERSAMPLE_6K_SLOT = 13
+internal const val ANIME_JANAI_SUPERSAMPLE_6K_48_SLOT = 14
+internal const val ANIME_JANAI_SUPERSAMPLE_6K_60_SLOT = 15
+internal const val ANIME_JANAI_DEEP_REMASTER_6K_SLOT = 16
 
 internal enum class DesktopVideoPipeline(val wireValue: String, val label: String) {
     ANIME_JANAI("ANIME_JANAI", "AnimeJaNai Ultra"),
@@ -46,18 +49,23 @@ internal enum class AnimeJaNaiAiEngine(
     ),
     SHARP(
         "SHARP",
-        "V3.1 Sharp",
-        "Crisper 4K AI upscaling (full 16-bit 4:4:4 output) that pulls out cleaner lines and finer detail before any polish shaders run.",
+        "V3.1 Sharp 4K",
+        "Fast, crisp 4K AI upscaling (full 16-bit 4:4:4 output) built for all frame rates up to 120 fps.",
     ),
     SUPERSAMPLE_6K(
         "SUPERSAMPLE_6K",
-        "6K Supersample",
-        "2-stage 6K AI supersampling (810p -> 6K on 1080p, 5K on 720p) downscaled back to 4K for zero-jaggy vector lines and dramatic restoration on soft Blu-rays (24 fps).",
+        "Eye Candy 6K",
+        "Dual-stage 6K neural upscaling (IllustrationJaNai V3 Denoise -> V3.1 Sharp at 5760x3240) downscaled cleanly to 4K for spotless liquid cel fills and ultra-clean lines at 24, 48, or 60 fps.",
+    ),
+    DEEP_REMASTER_6K(
+        "DEEP_REMASTER_6K",
+        "Deep Remaster 6K",
+        "Heavy APISR neural reconstruction -> V3.1 Sharp 6K supersampling + TemporalFix s3. Redraws blurry 2000s classics and soft Blu-rays into studio-sharp 4K at native 24 fps.",
     ),
     OFF(
         "OFF",
         "Shaders / Off",
-        "Skips AnimeJaNai upscaling so classic Anime4K shaders or the original video run directly (motion smoothing still works).",
+        "Skips CUDA AI upscaling so ArtCNN GPU shaders or the original video run directly (motion smoothing still works).",
     ),
     CUSTOM(
         "CUSTOM",
@@ -67,7 +75,7 @@ internal enum class AnimeJaNaiAiEngine(
 
     companion object {
         fun fromWire(value: String?): AnimeJaNaiAiEngine =
-            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: SHARP
+            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: SUPERSAMPLE_6K
     }
 }
 
@@ -145,31 +153,31 @@ internal enum class AnimeJaNaiShaderStyle(
     NONE(
         "NONE",
         "AI Only",
-        "No line thinning, denoising, or extra sharpening — pure neural upscaling only.",
+        "No line thinning, depth sculpting, or glow — pure neural upscaling only.",
     ),
-    CLEAN_LINES(
-        "CLEAN_LINES",
-        "Clean + Lines",
-        "4K-tuned non-local means denoise for spotless skin and skies, 4K/6K highlight clamp, Anime4K detail restore, thin outlines, and edge-only ink darkening.",
+    EYE_CANDY(
+        "EYE_CANDY",
+        "Eye Candy",
+        "Triple multi-scale whisper-thinning (zero thick ink darkening), edge-stopping 4K depth sculpting, and clean selective optical glow for bright highlights.",
     ),
-    LINES_ONLY(
-        "LINES_ONLY",
-        "Lines Only",
-        "Zero-smoothing sharpness for clean modern anime: 4K/6K highlight clamp, Anime4K detail restore, thin outlines, and edge-only ink darkening that leaves flat skin untouched.",
+    CRISP_SILK(
+        "CRISP_SILK",
+        "Crisp Silk",
+        "Triple multi-scale whisper-thinning and 4K depth sculpting with zero light glow — ultra-sleek modern lines and spotless cel surfaces.",
     ),
-    ANIME4K(
-        "ANIME4K",
-        "Anime4K",
-        "Classic 11-pass Anime4K HQ shader stack (nlmeans + double Anime4K CNN + triple line thinning). Automatically switches AI Upscaler off so shaders upscale from source resolution.",
+    ARTCNN(
+        "ARTCNN",
+        "ArtCNN GPU",
+        "Modern ArtCNN neural GPU upscaler + triple whisper-thinning, 4K depth sculpting, and selective glow. Switches CUDA AI off so it runs cleanly on any GPU.",
     );
 
     companion object {
         fun fromWire(value: String?): AnimeJaNaiShaderStyle = when (value?.uppercase()) {
             "NONE" -> NONE
-            "CLEAN_LINES" -> CLEAN_LINES
-            "LINES_ONLY" -> LINES_ONLY
-            "ANIME4K" -> ANIME4K
-            else -> CLEAN_LINES
+            "EYE_CANDY", "CLEAN_LINES" -> EYE_CANDY
+            "CRISP_SILK", "LINES_ONLY" -> CRISP_SILK
+            "ARTCNN", "ANIME4K" -> ARTCNN
+            else -> EYE_CANDY
         }
     }
 }
@@ -186,18 +194,18 @@ internal enum class AnimeJaNaiColorLook(
     ),
     CINEMA(
         "CINEMA",
-        "Cinema",
-        "Deeper mid-shadows, crisp contrast, and a subtle color lift tuned to keep near-black OLED shadow detail intact.",
+        "Cinema OLED",
+        "Perceptual OKLab 4K OLED mastering: deep sleek blacks, clean luminous midtones, richer color depth, and protected natural skin tones.",
     ),
     DEEP_CONTRAST(
         "DEEP_CONTRAST",
         "Deep Contrast",
-        "Stronger ink contrast and deeper blacks for bold stylized animation.",
+        "Deeper ink shadow curve layered onto Cinema OLED for bold, moody high-contrast anime.",
     ),
     VIVID_OLED(
         "VIVID_OLED",
         "Vivid OLED",
-        "Richer saturation and strong contrast built to make bright anime colors pop on OLED displays.",
+        "Perceptual OKLab high-vibrancy OLED mastering with jewel-toned shadow richness and natural skin protection.",
     );
 
     companion object {
@@ -217,60 +225,71 @@ internal enum class AnimeJaNaiLookPreset(
     val shaderStyle: AnimeJaNaiShaderStyle,
     val colorLook: AnimeJaNaiColorLook,
 ) {
-    ULTRA_REMASTER(
-        key = "ultra_remaster",
+    EYE_CANDY_6K(
+        key = "eye_candy_6k",
         shortcutNumber = 1,
-        nameLabel = "Ultra Remaster",
+        nameLabel = "Eye Candy 6K",
         badge = "Recommended",
-        summary = "Sharp 4K AI · Clean denoise, crisp linework & Cinema contrast",
-        tooltip = "Best all-rounder for older and newer anime: V3.1 Sharp 4K AI + TemporalFix s2 paired with 4K denoise, crisp line restoration, and edge-only ink darkening that keeps skin spotless at 48 & 60 fps.",
-        aiEngine = AnimeJaNaiAiEngine.SHARP,
-        shaderStyle = AnimeJaNaiShaderStyle.CLEAN_LINES,
-        colorLook = AnimeJaNaiColorLook.CINEMA,
-    ),
-    PRECISION_4K(
-        key = "precision_4k",
-        shortcutNumber = 2,
-        nameLabel = "Precision 4K",
-        badge = "Zero Blur",
-        summary = "Sharp 4K AI · Zero smoothing so fine modern textures stay untouched",
-        tooltip = "Built for clean modern anime where you want zero extra smoothing and maximum background detail. Keeps edge-only line polish so flat skin stays spotless at 48, 60, or 120 fps.",
-        aiEngine = AnimeJaNaiAiEngine.SHARP,
-        shaderStyle = AnimeJaNaiShaderStyle.LINES_ONLY,
-        colorLook = AnimeJaNaiColorLook.CINEMA,
-    ),
-    RESTORE_6K(
-        key = "restore_6k",
-        shortcutNumber = 3,
-        nameLabel = "6K Restore",
-        badge = "6K · 24p",
-        summary = "Supersamples soft older releases to 6K, then downscales to 4K",
-        tooltip = "Built for soft, grainy older 720p/1080p releases: stabilizes noise with TemporalFix s2, renders to 6K (5K on 720p), cleans and sharpens at 6K, then downscales cleanly to 4K for anti-aliased vector edges. Runs at native 24 fps.",
+        summary = "6K Dual-AI · Razor-thin lines, sculpted depth & Cinema OLED (24–60 fps)",
+        tooltip = "Flagship modern look: renders at 6K through IllustrationJaNai V3 Denoise + V3.1 Sharp, applies triple whisper-thinning with zero line darkening, 4K depth sculpting, selective glow, and perceptual OKLab OLED color. Runs smoothly at 24, 48, and 60 fps.",
         aiEngine = AnimeJaNaiAiEngine.SUPERSAMPLE_6K,
-        shaderStyle = AnimeJaNaiShaderStyle.CLEAN_LINES,
+        shaderStyle = AnimeJaNaiShaderStyle.EYE_CANDY,
+        colorLook = AnimeJaNaiColorLook.CINEMA,
+    ),
+    DEEP_REMASTER_6K(
+        key = "deep_remaster_6k",
+        shortcutNumber = 2,
+        nameLabel = "Deep Remaster 6K",
+        badge = "6K · Classics",
+        summary = "APISR 6K Reconstruction · Resurrects blurry 2000s classics (24 fps)",
+        tooltip = "Built for older soft releases like Death Note and 2000s Blu-rays: TemporalFix s3 + APISR neural reconstruction -> V3.1 Sharp 6K redraws blurry eyes, hair, and details, paired with triple whisper-thinning and Cinema OLED mastering (24 fps).",
+        aiEngine = AnimeJaNaiAiEngine.DEEP_REMASTER_6K,
+        shaderStyle = AnimeJaNaiShaderStyle.EYE_CANDY,
+        colorLook = AnimeJaNaiColorLook.CINEMA,
+    ),
+    EYE_CANDY_4K(
+        key = "eye_candy_4k",
+        shortcutNumber = 3,
+        nameLabel = "Eye Candy 4K",
+        badge = "4K · 120 fps",
+        summary = "V3.1 Sharp 4K AI · Full Eye Candy polish up to 120 fps",
+        tooltip = "Ultra-fast 4K daily driver with the exact same triple whisper-thinning, 4K depth sculpting, selective glow, and Cinema OLED mastering — tuned to fly cleanly at 48, 60, and 120 fps.",
+        aiEngine = AnimeJaNaiAiEngine.SHARP,
+        shaderStyle = AnimeJaNaiShaderStyle.EYE_CANDY,
+        colorLook = AnimeJaNaiColorLook.CINEMA,
+    ),
+    CRISP_STUDIO(
+        key = "crisp_studio",
+        shortcutNumber = 4,
+        nameLabel = "Crisp Studio",
+        badge = "Zero Glow",
+        summary = "Sharp 4K AI · Razor-thin lines & 3D depth with zero optical glow",
+        tooltip = "Clean, ultra-sleek modern linework and sculpted depth without any light bloom — ideal for clean modern anime at 24, 48, 60, or 120 fps.",
+        aiEngine = AnimeJaNaiAiEngine.SHARP,
+        shaderStyle = AnimeJaNaiShaderStyle.CRISP_SILK,
         colorLook = AnimeJaNaiColorLook.CINEMA,
     ),
     REFERENCE(
         key = "reference",
-        shortcutNumber = 4,
+        shortcutNumber = 5,
         nameLabel = "Reference",
-        badge = "Studio",
+        badge = "Pure AI",
         summary = "Natural 4K AI only · Original line weight & studio colors untouched",
         tooltip = "Faithful 4K restoration for films and classics. Keeps original line thickness, painted background texture, and studio colors untouched while cleaning softness and compression.",
         aiEngine = AnimeJaNaiAiEngine.NATURAL,
         shaderStyle = AnimeJaNaiShaderStyle.NONE,
         colorLook = AnimeJaNaiColorLook.REFERENCE,
     ),
-    ANIME4K_SHADERS(
-        key = "anime4k_shaders",
-        shortcutNumber = 5,
-        nameLabel = "Anime4K Shaders",
+    ARTCNN_SHADERS(
+        key = "artcnn_shaders",
+        shortcutNumber = 6,
+        nameLabel = "ArtCNN Shaders",
         badge = "GPU Only",
-        summary = "Classic 11-pass Anime4K GPU shaders · Lighter, works on any GPU",
-        tooltip = "Runs the classic 11-pass Anime4K HQ shader stack with Deep Contrast and no AI upscaler — lighter and works on any GPU (still supports RIFE motion smoothing on NVIDIA GPUs).",
+        summary = "Modern neural GPU shader + Eye Candy polish · Works on any GPU",
+        tooltip = "Runs the modern ArtCNN neural GPU upscaler paired with triple whisper-thinning, 4K depth sculpting, and Cinema OLED without CUDA AI upscaling — lightweight and compatible with any GPU.",
         aiEngine = AnimeJaNaiAiEngine.OFF,
-        shaderStyle = AnimeJaNaiShaderStyle.ANIME4K,
-        colorLook = AnimeJaNaiColorLook.DEEP_CONTRAST,
+        shaderStyle = AnimeJaNaiShaderStyle.ARTCNN,
+        colorLook = AnimeJaNaiColorLook.CINEMA,
     ),
     ORIGINAL(
         key = "original",
@@ -285,11 +304,19 @@ internal enum class AnimeJaNaiLookPreset(
     );
 
     val isNative24Locked: Boolean
-        get() = this == ORIGINAL || this == RESTORE_6K
+        get() = this == ORIGINAL || this == DEEP_REMASTER_6K
 
     companion object {
-        fun fromKey(key: String?): AnimeJaNaiLookPreset? =
-            entries.firstOrNull { it.key.equals(key, ignoreCase = true) }
+        fun fromKey(key: String?): AnimeJaNaiLookPreset? = when (key?.lowercase()) {
+            "eye_candy_6k", "ultra_remaster" -> EYE_CANDY_6K
+            "deep_remaster_6k", "restore_6k" -> DEEP_REMASTER_6K
+            "eye_candy_4k" -> EYE_CANDY_4K
+            "crisp_studio", "precision_4k" -> CRISP_STUDIO
+            "reference" -> REFERENCE
+            "artcnn_shaders", "anime4k_shaders" -> ARTCNN_SHADERS
+            "original" -> ORIGINAL
+            else -> entries.firstOrNull { it.key.equals(key, ignoreCase = true) }
+        }
 
         fun fromShortcut(number: Int): AnimeJaNaiLookPreset? =
             entries.firstOrNull { it.shortcutNumber == number }
@@ -300,12 +327,15 @@ internal enum class AnimeJaNaiUpscaleModel(val modelName: String, val label: Str
     V3_1_NATURAL("2x_AnimeJaNai_HD_V3.1_Balanced_SPANF3_b8f64_unshuffle_fp16", "V3.1 Natural (Balanced)"),
     V3_1_SHARP("2x_AnimeJaNai_HD_V3.1Sharp1_Balanced_SPANF3_b8f64_unshuffle_fp16", "V3.1 Sharp (Balanced)"),
     V3_1_PERFORMANCE("2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16", "V3.1 Natural (Performance)"),
-    V3_1_SHARP_PERFORMANCE("2x_AnimeJaNai_HD_V3.1Sharp1_Performance_SPANF3_b5f48_unshuffle_fp16", "V3.1 Sharp (Performance)");
+    V3_1_SHARP_PERFORMANCE("2x_AnimeJaNai_HD_V3.1Sharp1_Performance_SPANF3_b5f48_unshuffle_fp16", "V3.1 Sharp (Performance)"),
+    ILLUS_V3_DENOISE("2x_IllustrationJaNai_V3denoise_SPAN_S_30k_fp16", "IllustrationJaNai V3 Denoise (2x)"),
+    APISR_2X("2x_APISR_RRDB_GAN_fp16", "APISR RRDB GAN (2x Classic Remaster)");
 
     companion object {
         const val SD_COMPACT_MODEL = "2x_AnimeJaNai_SD_V1beta34_Compact_1x3xHxW_dyn-HW_strong_fp16_op21_dynamo"
+        val CORE_REQUIRED_MODELS = listOf(V3_1_NATURAL, V3_1_SHARP, V3_1_PERFORMANCE, V3_1_SHARP_PERFORMANCE)
         fun fromModelName(name: String?): AnimeJaNaiUpscaleModel =
-            entries.firstOrNull { it.modelName == name } ?: V3_1_NATURAL
+            entries.firstOrNull { it.modelName == name } ?: V3_1_SHARP
     }
 }
 
@@ -343,7 +373,7 @@ internal enum class AnimeJaNaiRifeFactor(
 internal enum class AnimeJaNaiOledSdrMode(val wireValue: String, val label: String, val description: String) {
     ACCURATE_SDR("ACCURATE_SDR", "Accurate SDR", "Standard SDR output with untouched studio brightness levels"),
     POWER22_SDR("POWER22_SDR", "Pure 2.2 Blacks", "Recommended for Windows HDR OLEDs — fixes lifted gray shadows while keeping whites natural"),
-    HDR_EXPANSION("HDR_EXPANSION", "HDR Boost", "Optional SDR-to-HDR highlight lift tied to your Windows SDR brightness level");
+    HDR_EXPANSION("HDR_EXPANSION", "Highlight HDR", "Highlight-only OLED HDR — keeps faces & dialogue calm SDR while fire, sunlight, and neon pop in HDR");
 
     companion object {
         fun fromWire(value: String?): AnimeJaNaiOledSdrMode =
@@ -369,16 +399,16 @@ internal data class AnimeJaNaiPresetInfo(
 
 internal data class AnimeJaNaiSettingsState(
     val routingMode: AnimeJaNaiRoutingMode = AnimeJaNaiRoutingMode.AUTO,
-    val aiEngine: AnimeJaNaiAiEngine = AnimeJaNaiAiEngine.SHARP,
+    val aiEngine: AnimeJaNaiAiEngine = AnimeJaNaiAiEngine.SUPERSAMPLE_6K,
     val motionMode: AnimeJaNaiMotionMode = AnimeJaNaiMotionMode.CINEMA_48,
-    val shaderStyle: AnimeJaNaiShaderStyle = AnimeJaNaiShaderStyle.CLEAN_LINES,
+    val shaderStyle: AnimeJaNaiShaderStyle = AnimeJaNaiShaderStyle.EYE_CANDY,
     val colorLook: AnimeJaNaiColorLook = AnimeJaNaiColorLook.CINEMA,
     val chromaCleanupEnabled: Boolean = true,
-    val defaultSlot: Int = 6,
+    val defaultSlot: Int = ANIME_JANAI_SUPERSAMPLE_6K_48_SLOT,
     val debandEnabled: Boolean = true,
     val staticGrainEnabled: Boolean = false,
     val oledSdrMode: AnimeJaNaiOledSdrMode = AnimeJaNaiOledSdrMode.POWER22_SDR,
-    val oledTargetPeakNits: Int = 400,
+    val oledTargetPeakNits: Int = 550,
     val hdrExpansionToneMapper: AnimeJaNaiHdrToneMapper = AnimeJaNaiHdrToneMapper.SPLINE,
     val preserveAssTypesetting: Boolean = true,
     val pipAutoBypass: Boolean = true,
@@ -387,7 +417,7 @@ internal data class AnimeJaNaiSettingsState(
     val slot4UsePerformanceFallback: Boolean = false,
     val sdTwoStageUpscale: Boolean = true,
     val customModel: AnimeJaNaiUpscaleModel = AnimeJaNaiUpscaleModel.V3_1_SHARP,
-    val customTemporalFix: AnimeJaNaiTemporalFix = AnimeJaNaiTemporalFix.S1,
+    val customTemporalFix: AnimeJaNaiTemporalFix = AnimeJaNaiTemporalFix.S2,
     val customRifeFactor: AnimeJaNaiRifeFactor = AnimeJaNaiRifeFactor.X2,
     val customRifeSceneThreshold: Double = 0.150,
     val statsHudVisible: Boolean = false,
@@ -414,7 +444,13 @@ internal data class AnimeJaNaiSettingsState(
                 AnimeJaNaiMotionMode.SMOOTH_60 -> 7
                 AnimeJaNaiMotionMode.ULTRA_120 -> 8
             }
-            AnimeJaNaiAiEngine.SUPERSAMPLE_6K -> ANIME_JANAI_SUPERSAMPLE_6K_SLOT
+            AnimeJaNaiAiEngine.SUPERSAMPLE_6K -> when (motion) {
+                AnimeJaNaiMotionMode.NATIVE_24 -> ANIME_JANAI_SUPERSAMPLE_6K_SLOT
+                AnimeJaNaiMotionMode.CINEMA_48 -> ANIME_JANAI_SUPERSAMPLE_6K_48_SLOT
+                AnimeJaNaiMotionMode.SMOOTH_60 -> ANIME_JANAI_SUPERSAMPLE_6K_60_SLOT
+                AnimeJaNaiMotionMode.ULTRA_120 -> 8
+            }
+            AnimeJaNaiAiEngine.DEEP_REMASTER_6K -> ANIME_JANAI_DEEP_REMASTER_6K_SLOT
             AnimeJaNaiAiEngine.OFF -> when (motion) {
                 AnimeJaNaiMotionMode.NATIVE_24 -> 0
                 AnimeJaNaiMotionMode.CINEMA_48 -> 9
@@ -433,7 +469,7 @@ internal data class AnimeJaNaiSettingsState(
                 4 -> Triple(AnimeJaNaiAiEngine.NATURAL, AnimeJaNaiMotionMode.ULTRA_120, AnimeJaNaiShaderStyle.NONE)
                 5 -> Triple(AnimeJaNaiAiEngine.SHARP, AnimeJaNaiMotionMode.CINEMA_48, AnimeJaNaiShaderStyle.NONE)
                 6 -> Triple(AnimeJaNaiAiEngine.CUSTOM, AnimeJaNaiMotionMode.NATIVE_24, AnimeJaNaiShaderStyle.NONE)
-                else -> Triple(AnimeJaNaiAiEngine.SHARP, AnimeJaNaiMotionMode.CINEMA_48, AnimeJaNaiShaderStyle.CLEAN_LINES)
+                else -> Triple(AnimeJaNaiAiEngine.SUPERSAMPLE_6K, AnimeJaNaiMotionMode.CINEMA_48, AnimeJaNaiShaderStyle.EYE_CANDY)
             }
     }
 }
@@ -441,7 +477,7 @@ internal data class AnimeJaNaiSettingsState(
 @Serializable
 internal data class DesktopVideoSessionConfig(
     val pipeline: String = DesktopVideoPipeline.STANDARD_RTX.wireValue,
-    val desiredSlot: Int = 6,
+    val desiredSlot: Int = ANIME_JANAI_SUPERSAMPLE_6K_48_SLOT,
     val ajiLibPath: String = "",
     val confPath: String = "",
     val modelDir: String = "",
@@ -455,10 +491,10 @@ internal data class DesktopVideoSessionConfig(
     val debandEnabled: Boolean = true,
     val staticGrainEnabled: Boolean = false,
     val chromaCleanupEnabled: Boolean = true,
-    val shaderStyle: String = AnimeJaNaiShaderStyle.CLEAN_LINES.wireValue,
+    val shaderStyle: String = AnimeJaNaiShaderStyle.EYE_CANDY.wireValue,
     val colorLook: String = AnimeJaNaiColorLook.CINEMA.wireValue,
     val oledSdrMode: String = AnimeJaNaiOledSdrMode.POWER22_SDR.wireValue,
-    val oledTargetPeakNits: Int = 400,
+    val oledTargetPeakNits: Int = 550,
     val hdrExpansionToneMapper: String = AnimeJaNaiHdrToneMapper.SPLINE.wireValue,
     val preserveAssTypesetting: Boolean = true,
     val pipAutoBypass: Boolean = true,
@@ -475,7 +511,7 @@ internal data class DesktopVideoSessionConfig(
 
 internal object AnimeJaNaiSettingsRepository {
     private const val STORE_NAME = "nuvio_animejanai"
-    private const val CURRENT_SCHEMA_VERSION = 3
+    private const val CURRENT_SCHEMA_VERSION = 4
 
     private const val KEY_SCHEMA_VERSION = "settings_schema_version"
     private const val KEY_ROUTING_MODE = "routing_mode"
@@ -539,7 +575,10 @@ internal object AnimeJaNaiSettingsRepository {
             AnimeJaNaiPresetInfo(10, "RIFE Only · 60 fps", "Source RIFE 2.5x (no AI upscale)"),
             AnimeJaNaiPresetInfo(11, "RIFE Only · $highFps", "Source RIFE (no AI upscale)"),
             AnimeJaNaiPresetInfo(12, "Custom Slot 12", "User-configured model, TemporalFix, and RIFE"),
-            AnimeJaNaiPresetInfo(13, "6K Restore · 24 fps", "TemporalFix s2 -> 810p -> 6K 2-stage V3.1 Sharp FP16 (5K on 720p)"),
+            AnimeJaNaiPresetInfo(13, "Eye Candy 6K · 24 fps", "TemporalFix s2 -> IllustrationJaNai V3 Denoise -> V3.1 Sharp 6K"),
+            AnimeJaNaiPresetInfo(14, "Eye Candy 6K · 48 fps", "RIFE 2x -> IllustrationJaNai V3 Denoise -> V3.1 Sharp 6K"),
+            AnimeJaNaiPresetInfo(15, "Eye Candy 6K · 60 fps", "RIFE 2.5x -> IllustrationJaNai V3 Denoise -> V3.1 Sharp 6K"),
+            AnimeJaNaiPresetInfo(16, "Deep Remaster 6K · 24 fps", "TemporalFix s3 -> APISR GAN -> V3.1 Sharp 6K reconstruction"),
         )
     }
 
@@ -553,33 +592,49 @@ internal object AnimeJaNaiSettingsRepository {
             pre24pLockedMotionMode = null
         }
         // Guardrails:
-        // 1. Never stack the full 11-pass Anime4K shader pipeline on top of AI upscaling.
-        // 2. 6K Restore is a 24 fps mode:
-        //    - Entering 6K switches motion to 24 fps automatically.
-        //    - Explicitly picking 48/60/120 fps while in 6K steps cleanly to 4K Sharp AI (keeping shader style).
+        // 1. ArtCNN GPU-only shaders never stack on top of CUDA AI upscaling.
+        // 2. Deep Remaster 6K (APISR) is 24 fps only:
+        //    - Entering Deep Remaster 6K switches motion to 24 fps automatically.
+        //    - Picking 48/60 fps while in Deep Remaster 6K steps smoothly to Eye Candy 6K; 120 fps steps to 4K Sharp AI.
+        // 3. Eye Candy 6K supports 24 / 48 / 60 fps at full 6K; picking 120 fps steps smoothly to 4K Sharp AI.
         var guardedEngine = rawNext.aiEngine
         var guardedStyle = rawNext.shaderStyle
         var guardedMotion = rawNext.motionMode
 
-        if (guardedStyle == AnimeJaNaiShaderStyle.ANIME4K &&
-            prev.shaderStyle != AnimeJaNaiShaderStyle.ANIME4K
+        if (guardedStyle == AnimeJaNaiShaderStyle.ARTCNN &&
+            prev.shaderStyle != AnimeJaNaiShaderStyle.ARTCNN
         ) {
             guardedEngine = AnimeJaNaiAiEngine.OFF
-        } else if (guardedStyle == AnimeJaNaiShaderStyle.ANIME4K &&
+        } else if (guardedStyle == AnimeJaNaiShaderStyle.ARTCNN &&
             guardedEngine != AnimeJaNaiAiEngine.OFF
         ) {
-            guardedStyle = AnimeJaNaiShaderStyle.CLEAN_LINES
+            guardedStyle = AnimeJaNaiShaderStyle.EYE_CANDY
         }
 
-        val entered6k = guardedEngine == AnimeJaNaiAiEngine.SUPERSAMPLE_6K &&
-            prev.aiEngine != AnimeJaNaiAiEngine.SUPERSAMPLE_6K
+        val enteredDeepRemaster = guardedEngine == AnimeJaNaiAiEngine.DEEP_REMASTER_6K &&
+            prev.aiEngine != AnimeJaNaiAiEngine.DEEP_REMASTER_6K
 
-        if (entered6k) {
+        if (enteredDeepRemaster) {
             guardedMotion = AnimeJaNaiMotionMode.NATIVE_24
-        } else if (guardedEngine == AnimeJaNaiAiEngine.SUPERSAMPLE_6K &&
+        } else if (guardedEngine == AnimeJaNaiAiEngine.DEEP_REMASTER_6K &&
             guardedMotion != AnimeJaNaiMotionMode.NATIVE_24
         ) {
-            guardedEngine = AnimeJaNaiAiEngine.SHARP
+            guardedEngine = if (guardedMotion == AnimeJaNaiMotionMode.ULTRA_120) {
+                AnimeJaNaiAiEngine.SHARP
+            } else {
+                AnimeJaNaiAiEngine.SUPERSAMPLE_6K
+            }
+        }
+
+        if (guardedEngine == AnimeJaNaiAiEngine.SUPERSAMPLE_6K &&
+            guardedMotion == AnimeJaNaiMotionMode.ULTRA_120
+        ) {
+            guardedEngine = if (prev.aiEngine != AnimeJaNaiAiEngine.SUPERSAMPLE_6K) {
+                guardedMotion = AnimeJaNaiMotionMode.SMOOTH_60
+                AnimeJaNaiAiEngine.SUPERSAMPLE_6K
+            } else {
+                AnimeJaNaiAiEngine.SHARP
+            }
         }
 
         val resolvedSlot = resolveSlot(guardedEngine, guardedMotion).coerceIn(0, ANIME_JANAI_MAX_SLOT)
@@ -713,20 +768,30 @@ internal object AnimeJaNaiSettingsRepository {
                 return@runCatching migrated
             }
 
+            val rawSchema = schemaVersion ?: 2
             val rawAiEngine = AnimeJaNaiAiEngine.fromWire(store.getString(KEY_AI_ENGINE))
             val rawMotionMode = AnimeJaNaiMotionMode.fromWire(store.getString(KEY_MOTION_MODE))
-            val shaderStyle = AnimeJaNaiShaderStyle.fromWire(store.getString(KEY_SHADER_STYLE))
-            val aiEngine = if (shaderStyle == AnimeJaNaiShaderStyle.ANIME4K) AnimeJaNaiAiEngine.OFF else rawAiEngine
-            val motionMode = if (aiEngine == AnimeJaNaiAiEngine.SUPERSAMPLE_6K) {
-                AnimeJaNaiMotionMode.NATIVE_24
+            val rawShaderWire = store.getString(KEY_SHADER_STYLE)
+            val shaderStyle = AnimeJaNaiShaderStyle.fromWire(rawShaderWire)
+            // v3 -> v4 upgrade: migrate previous default (Sharp 4K + Clean Lines) smoothly to flagship Eye Candy 6K.
+            val migratedEngine = if (rawSchema < 4 &&
+                rawAiEngine == AnimeJaNaiAiEngine.SHARP &&
+                (rawShaderWire.isNullOrBlank() || rawShaderWire.equals("CLEAN_LINES", ignoreCase = true))
+            ) {
+                AnimeJaNaiAiEngine.SUPERSAMPLE_6K
             } else {
-                rawMotionMode
+                rawAiEngine
+            }
+            val aiEngine = if (shaderStyle == AnimeJaNaiShaderStyle.ARTCNN) AnimeJaNaiAiEngine.OFF else migratedEngine
+            val motionMode = when {
+                aiEngine == AnimeJaNaiAiEngine.DEEP_REMASTER_6K -> AnimeJaNaiMotionMode.NATIVE_24
+                aiEngine == AnimeJaNaiAiEngine.SUPERSAMPLE_6K && rawMotionMode == AnimeJaNaiMotionMode.ULTRA_120 ->
+                    AnimeJaNaiMotionMode.SMOOTH_60
+                else -> rawMotionMode
             }
             val colorLook = AnimeJaNaiColorLook.fromWire(store.getString(KEY_COLOR_LOOK))
             val rawOledMode = AnimeJaNaiOledSdrMode.fromWire(store.getString(KEY_OLED_SDR_MODE))
-            // v2 -> v3 upgrade: reset previously migrated blown-out HDR_EXPANSION to safe Pure 2.2 Blacks;
-            // fixed HDR Boost (with Windows SDR reference white) stays one click away.
-            val upgradedOledMode = if ((schemaVersion ?: 2) < CURRENT_SCHEMA_VERSION &&
+            val upgradedOledMode = if (rawSchema < 3 &&
                 rawOledMode == AnimeJaNaiOledSdrMode.HDR_EXPANSION
             ) {
                 AnimeJaNaiOledSdrMode.POWER22_SDR
@@ -744,7 +809,7 @@ internal object AnimeJaNaiSettingsRepository {
                 debandEnabled = store.getString(KEY_DEBAND)?.toBooleanStrictOrNull() ?: true,
                 staticGrainEnabled = store.getString(KEY_STATIC_GRAIN)?.toBooleanStrictOrNull() ?: false,
                 oledSdrMode = upgradedOledMode,
-                oledTargetPeakNits = (store.getString(KEY_OLED_PEAK_NITS)?.toIntOrNull() ?: 400).coerceIn(250, 1500),
+                oledTargetPeakNits = (store.getString(KEY_OLED_PEAK_NITS)?.toIntOrNull() ?: 550).coerceIn(250, 1500),
                 hdrExpansionToneMapper = AnimeJaNaiHdrToneMapper.fromWire(store.getString(KEY_HDR_TONE_MAPPER)),
                 preserveAssTypesetting = store.getString(KEY_PRESERVE_ASS)?.toBooleanStrictOrNull() ?: true,
                 pipAutoBypass = store.getString(KEY_PIP_AUTO_BYPASS)?.toBooleanStrictOrNull() ?: true,
@@ -759,7 +824,7 @@ internal object AnimeJaNaiSettingsRepository {
                 statsHudVisible = store.getString(KEY_STATS_HUD)?.toBooleanStrictOrNull() ?: false,
                 perSeriesOverrides = overrides,
             )
-            if ((schemaVersion ?: 2) < CURRENT_SCHEMA_VERSION) {
+            if (rawSchema < CURRENT_SCHEMA_VERSION) {
                 saveState(loaded)
             }
             loaded

@@ -18,6 +18,9 @@ internal object AnimeJaNaiConfigGenerator {
             settings = settings,
             displayRefreshHz = runtimeStatus.displayRefreshHz,
             hasTemporalFixS2 = runtimeStatus.hasTemporalFixS2,
+            hasTemporalFixS3 = runtimeStatus.hasTemporalFixS3,
+            hasApisrModel = runtimeStatus.hasApisrModel,
+            hasIllusDenoiseModel = runtimeStatus.hasIllusDenoiseModel,
             supportsNativeFp8 = runtimeStatus.gpuCapabilities.supportsNativeFp8,
         )
         if (!confFile.isFile || confFile.readText(StandardCharsets.UTF_8) != content) {
@@ -30,6 +33,9 @@ internal object AnimeJaNaiConfigGenerator {
         settings: AnimeJaNaiSettingsState,
         displayRefreshHz: Int,
         hasTemporalFixS2: Boolean = true,
+        hasTemporalFixS3: Boolean = true,
+        hasApisrModel: Boolean = true,
+        hasIllusDenoiseModel: Boolean = true,
         supportsNativeFp8: Boolean = true,
     ): String {
         val isMidHighHz = displayRefreshHz in 135..170
@@ -37,10 +43,26 @@ internal object AnimeJaNaiConfigGenerator {
         val highFpsLabel = if (isMidHighHz) "72 fps (3x)" else "120 fps (5x)"
         // Native FP8 SPANF3 kernels require Blackwell (RTX 50-series); RTX 20/30/40 safely use FP16.
         val highFpsPrecision = if (!isMidHighHz && supportsNativeFp8) "fp8" else "fp16"
+        val fast6kPrecision = if (supportsNativeFp8) "fp8" else "fp16"
         // 5x 120 fps on 240 Hz requires the lighter Performance FP8 model to leave shader headroom;
         // 3x 72 fps on 144-165 Hz defaults to Balanced FP16 unless Performance fallback is opted in.
         val usePerfForHighFps = !isMidHighHz || settings.slot4UsePerformanceFallback
         val sharpTemporalFix = if (hasTemporalFixS2) AnimeJaNaiTemporalFix.S2 else AnimeJaNaiTemporalFix.S1
+        val deepRemasterTemporalFix = when {
+            hasTemporalFixS3 -> AnimeJaNaiTemporalFix.S3
+            hasTemporalFixS2 -> AnimeJaNaiTemporalFix.S2
+            else -> AnimeJaNaiTemporalFix.S1
+        }
+        val eyeCandy6kStage1 = if (hasIllusDenoiseModel) {
+            AnimeJaNaiUpscaleModel.ILLUS_V3_DENOISE.modelName
+        } else {
+            AnimeJaNaiUpscaleModel.V3_1_SHARP.modelName
+        }
+        val deepRemasterStage1 = if (hasApisrModel) {
+            AnimeJaNaiUpscaleModel.APISR_2X.modelName
+        } else {
+            AnimeJaNaiUpscaleModel.V3_1_SHARP.modelName
+        }
         val highNaturalModel = if (usePerfForHighFps) {
             AnimeJaNaiUpscaleModel.V3_1_PERFORMANCE
         } else {
@@ -192,59 +214,115 @@ internal object AnimeJaNaiConfigGenerator {
                 sdTwoStage = settings.sdTwoStageUpscale,
             )
 
-            // Slot 13: 6K Restore (24 fps) — TemporalFix s2 -> 810p -> 6K (5760x3240); 720p -> 5K (5120x2880)
-            appendSupersample6kSlot(
+            // Slot 13: Eye Candy 6K (24 fps) — TemporalFix s2 -> 810p -> IllustrationJaNai V3 Denoise -> V3.1 Sharp 6K
+            appendDualStage6kSlot(
                 slot = ANIME_JANAI_SUPERSAMPLE_6K_SLOT,
+                profileName = "Eye Candy 6K · 24 fps",
+                stage1Model = eyeCandy6kStage1,
+                stage2Model = AnimeJaNaiUpscaleModel.V3_1_SHARP.modelName,
                 temporalFix = sharpTemporalFix,
+                rifeEnabled = false,
+                rifeNum = 1,
+                rifeDen = 1,
                 sdTwoStage = settings.sdTwoStageUpscale,
+                spanPrecision = "fp16",
+            )
+
+            // Slot 14: Eye Candy 6K (48 fps) — Source-res RIFE 2x -> IllustrationJaNai V3 Denoise -> V3.1 Sharp Perf 6K
+            appendDualStage6kSlot(
+                slot = ANIME_JANAI_SUPERSAMPLE_6K_48_SLOT,
+                profileName = "Eye Candy 6K · 48 fps",
+                stage1Model = eyeCandy6kStage1,
+                stage2Model = AnimeJaNaiUpscaleModel.V3_1_SHARP_PERFORMANCE.modelName,
+                temporalFix = AnimeJaNaiTemporalFix.OFF,
+                rifeEnabled = true,
+                rifeNum = 2,
+                rifeDen = 1,
+                sdTwoStage = settings.sdTwoStageUpscale,
+                spanPrecision = fast6kPrecision,
+            )
+
+            // Slot 15: Eye Candy 6K (60 fps) — Source-res RIFE 2.5x -> IllustrationJaNai V3 Denoise -> V3.1 Sharp Perf 6K
+            appendDualStage6kSlot(
+                slot = ANIME_JANAI_SUPERSAMPLE_6K_60_SLOT,
+                profileName = "Eye Candy 6K · 60 fps",
+                stage1Model = eyeCandy6kStage1,
+                stage2Model = AnimeJaNaiUpscaleModel.V3_1_SHARP_PERFORMANCE.modelName,
+                temporalFix = AnimeJaNaiTemporalFix.OFF,
+                rifeEnabled = true,
+                rifeNum = 5,
+                rifeDen = 2,
+                sdTwoStage = settings.sdTwoStageUpscale,
+                spanPrecision = fast6kPrecision,
+            )
+
+            // Slot 16: Deep Remaster 6K (24 fps) — TemporalFix s3 -> 810p -> APISR GAN -> V3.1 Sharp 6K
+            appendDualStage6kSlot(
+                slot = ANIME_JANAI_DEEP_REMASTER_6K_SLOT,
+                profileName = "Deep Remaster 6K · 24 fps",
+                stage1Model = deepRemasterStage1,
+                stage2Model = AnimeJaNaiUpscaleModel.V3_1_SHARP.modelName,
+                temporalFix = deepRemasterTemporalFix,
+                rifeEnabled = false,
+                rifeNum = 1,
+                rifeDen = 1,
+                sdTwoStage = settings.sdTwoStageUpscale,
+                spanPrecision = "fp16",
             )
         }
     }
 
-    private fun StringBuilder.appendSupersample6kSlot(
+    private fun StringBuilder.appendDualStage6kSlot(
         slot: Int,
+        profileName: String,
+        stage1Model: String,
+        stage2Model: String,
         temporalFix: AnimeJaNaiTemporalFix,
+        rifeEnabled: Boolean,
+        rifeNum: Int,
+        rifeDen: Int,
         sdTwoStage: Boolean,
+        spanPrecision: String,
     ) {
-        val sharpModel = AnimeJaNaiUpscaleModel.V3_1_SHARP.modelName
+        val rifeBeforeUpscale = temporalFix == AnimeJaNaiTemporalFix.OFF
         appendLine("[slot_$slot]")
-        appendLine("profile_name=6K Restore · 24 fps")
-        appendLine("native_span_precision=fp16")
+        appendLine("profile_name=$profileName")
+        appendLine("native_span_precision=$spanPrecision")
 
-        // Chain 1: 1080p / >720p HD -> TemporalFix s2 -> downscale to 75% (810p) then 2x + 2x = 6K (5760x3240)
+        // Chain 1: 1080p / >720p HD -> downscale to 75% (810p) then Stage 1 (2x) -> Stage 2 (2x) = 6K (5760x3240)
         appendChain(
             chainIndex = 1,
             minResolution = "1281x721",
             maxResolution = HD_MAX_RES,
             upscale = true,
-            models = listOf(sharpModel, sharpModel),
+            models = listOf(stage1Model, stage2Model),
             modelResizeFactors = listOf(75, 100),
             temporalFix = temporalFix,
-            rifeEnabled = false,
-            rifeNum = 1,
-            rifeDen = 1,
+            rifeEnabled = rifeEnabled,
+            rifeNum = rifeNum,
+            rifeDen = rifeDen,
             rifeSceneThreshold = "0.150",
-            rifeBeforeUpscale = false,
+            rifeBeforeUpscale = rifeBeforeUpscale,
         )
 
-        // Chain 2: 720p HD (including 4:3 960x720) -> TemporalFix s2 -> 2x + 2x = 5K (5120x2880)
+        // Chain 2: 720p HD (including 4:3 960x720) -> Stage 1 (2x) -> Stage 2 (2x) = 5K (5120x2880)
         appendChain(
             chainIndex = 2,
             minResolution = "900x680",
             maxResolution = HD_MAX_RES,
             upscale = true,
-            models = listOf(sharpModel, sharpModel),
+            models = listOf(stage1Model, stage2Model),
             temporalFix = temporalFix,
-            rifeEnabled = false,
-            rifeNum = 1,
-            rifeDen = 1,
+            rifeEnabled = rifeEnabled,
+            rifeNum = rifeNum,
+            rifeDen = rifeDen,
             rifeSceneThreshold = "0.150",
-            rifeBeforeUpscale = false,
+            rifeBeforeUpscale = rifeBeforeUpscale,
         )
 
-        // Chain 3: SD (<720p) -> TemporalFix s2 -> SD Compact (+ V3.1 Sharp when 2-stage SD is enabled)
+        // Chain 3: SD (<720p) -> SD Compact (+ Stage 1 or Stage 2 when 2-stage SD is enabled)
         val sdModels = if (sdTwoStage) {
-            listOf(AnimeJaNaiUpscaleModel.SD_COMPACT_MODEL, sharpModel)
+            listOf(AnimeJaNaiUpscaleModel.SD_COMPACT_MODEL, stage1Model)
         } else {
             listOf(AnimeJaNaiUpscaleModel.SD_COMPACT_MODEL)
         }
@@ -255,11 +333,11 @@ internal object AnimeJaNaiConfigGenerator {
             upscale = true,
             models = sdModels,
             temporalFix = temporalFix,
-            rifeEnabled = false,
-            rifeNum = 1,
-            rifeDen = 1,
+            rifeEnabled = rifeEnabled,
+            rifeNum = rifeNum,
+            rifeDen = rifeDen,
             rifeSceneThreshold = "0.150",
-            rifeBeforeUpscale = false,
+            rifeBeforeUpscale = rifeBeforeUpscale,
         )
         appendLine()
     }

@@ -25,14 +25,17 @@
 
   const SHADER_LABELS = {
     NONE: "AI Only",
-    CLEAN_LINES: "Clean + Lines",
-    LINES_ONLY: "Lines Only",
-    ANIME4K: "Anime4K",
+    EYE_CANDY: "Eye Candy",
+    CRISP_SILK: "Crisp Silk",
+    ARTCNN: "ArtCNN GPU",
+    CLEAN_LINES: "Eye Candy",
+    LINES_ONLY: "Crisp Silk",
+    ANIME4K: "ArtCNN GPU",
   };
 
   const COLOR_LABELS = {
     REFERENCE: "Reference",
-    CINEMA: "Cinema",
+    CINEMA: "Cinema OLED",
     DEEP_CONTRAST: "Deep Contrast",
     VIVID_OLED: "Vivid OLED",
   };
@@ -53,15 +56,15 @@
       Number(st.effectivePeakNits || 0),
       String(st.outFormat || ""),
       s.activeLookKey || "",
-      s.aiEngine || "SHARP",
+      s.aiEngine || "SUPERSAMPLE_6K",
       s.motionMode || "48",
-      s.shaderStyle || "CLEAN_LINES",
+      s.shaderStyle || "EYE_CANDY",
       s.colorLook || "CINEMA",
       Boolean(s.chromaCleanupEnabled),
       Boolean(s.debandEnabled),
       Boolean(s.staticGrainEnabled),
       s.oledSdrMode || "POWER22_SDR",
-      Number(s.oledTargetPeakNits || 400),
+      Number(s.oledTargetPeakNits || 550),
       s.hdrExpansionToneMapper || "spline",
       isStatsHudVisible(s, st),
       s.seriesKey || "",
@@ -228,17 +231,18 @@
     const transferState = st.transferState || "UNKNOWN";
     const lookPresets = Array.isArray(s.lookPresets) ? s.lookPresets : [];
     const activeLookKey = s.activeLookKey || "";
-    const aiEngine = s.aiEngine || "SHARP";
+    const aiEngine = s.aiEngine || "SUPERSAMPLE_6K";
     const motionMode = s.motionMode || "48";
-    const shaderStyle = s.shaderStyle || "CLEAN_LINES";
+    const shaderStyle = s.shaderStyle || "EYE_CANDY";
     const colorLook = s.colorLook || "CINEMA";
     const chromaCleanup = s.chromaCleanupEnabled !== false;
     const activeSlot = typeof st.activeSlot === "number" ? st.activeSlot : Number(s.defaultSlot || 0);
     const outFmtLower = String(st.outFormat || "").toLowerCase();
     const aiOutputs444 = outFmtLower
       ? outFmtLower.includes("444")
-      : (!pureRef && isAjn && aiEngine !== "OFF" && activeSlot !== 0 && (activeSlot <= 8 || activeSlot === 12 || activeSlot === 13));
-    const isSupersample24p = aiEngine === "SUPERSAMPLE_6K";
+      : (!pureRef && isAjn && aiEngine !== "OFF" && activeSlot !== 0 && (activeSlot <= 8 || (activeSlot >= 12 && activeSlot <= 16)));
+    const isDeepRemaster24p = aiEngine === "DEEP_REMASTER_6K";
+    const isEyeCandy6k = aiEngine === "SUPERSAMPLE_6K";
     const refreshHz = Number(s.displayRefreshHz || 240);
     const isMidHighHz = refreshHz >= 135 && refreshHz <= 170;
     const ultraFpsLabel = isMidHighHz ? "72 fps" : "120 fps";
@@ -249,7 +253,7 @@
       : `5x high-refresh motion (120 fps on 24p anime) for 240 Hz displays. Uses the faster ${highFpsModelLabel} AI model so 4K shaders stay fluid with zero drops.`;
     const sdrWhiteNits = Number(st.sdrWhiteNits || 0);
     const effectivePeakNits = Number(st.effectivePeakNits || 0);
-    const selectedPeakNits = Number(s.oledTargetPeakNits || 400);
+    const selectedPeakNits = Number(s.oledTargetPeakNits || 550);
     const customTfix = s.customTemporalFix || "s1";
     const customRife = s.customRifeFactor || "2x";
     const isCustom3xOnHighHz = aiEngine === "CUSTOM" && customRife === "3x" && !isMidHighHz;
@@ -282,9 +286,9 @@
       const hotkeyHtml = p.shortcutNumber >= 1 && p.shortcutNumber <= 9
         ? `<span class="ajn-hotkey">Ctrl+Shift+${p.shortcutNumber}</span>`
         : "";
-      const badgeCls = p.key === "ultra_remaster"
+      const badgeCls = p.key === "eye_candy_6k"
         ? "ok"
-        : (p.key === "precision_4k" || p.key === "restore_6k" ? "accent" : "");
+        : (p.key === "deep_remaster_6k" || p.key === "eye_candy_4k" ? "accent" : "");
       return `
         <button class="ajn-preset-card ${selected ? "selected" : ""}" type="button"
           data-ajn-look="${escapeHtml(p.key)}"
@@ -302,12 +306,11 @@
     }).join("");
 
     const peakOptions = [
-      { nits: 300, label: "300 nits · Gentle Lift" },
-      { nits: 350, label: "350 nits · Subtle Glow" },
-      { nits: 400, label: "400 nits · True Black 400 (Rec)" },
-      { nits: 450, label: "450 nits · Balanced OLED" },
-      { nits: 600, label: "600 nits · Bright Highlights" },
-      { nits: 800, label: "800 nits · High Contrast" },
+      { nits: 350, label: "350 nits · Gentle Specular Lift" },
+      { nits: 450, label: "450 nits · True Black 400 OLED" },
+      { nits: 550, label: "550 nits · Balanced OLED (Rec)" },
+      { nits: 700, label: "700 nits · Vivid Speculars" },
+      { nits: 850, label: "850 nits · High Peak OLED" },
       { nits: 1000, label: "1000 nits · Peak 1000 Max" },
     ];
 
@@ -333,7 +336,11 @@
       <div class="ajn-section">
         <div class="ajn-section-title">
           <span>Motion Smoothness</span>
-          ${isCustom3xOnHighHz ? '<span class="ajn-badge accent">Custom: 72 fps (3x)</span>' : (isSupersample24p ? '<span class="ajn-badge warn">24 fps for 6K Restore</span>' : '<span class="ajn-badge ok">Works with 4K looks</span>')}
+          ${isCustom3xOnHighHz
+            ? '<span class="ajn-badge accent">Custom: 72 fps (3x)</span>'
+            : (isDeepRemaster24p
+              ? '<span class="ajn-badge warn">24 fps for Deep Remaster 6K</span>'
+              : (isEyeCandy6k ? '<span class="ajn-badge ok">24 / 48 / 60 fps in 6K</span>' : '<span class="ajn-badge ok">Works with 4K looks</span>'))}
         </div>
         <div class="ajn-seg-row four">
           <button class="ajn-seg-btn ${motionMode === "24" ? "selected" : ""}" type="button" data-ajn-motion="24"
@@ -343,12 +350,12 @@
           </button>
           <button class="ajn-seg-btn ${motionMode === "48" ? "selected" : ""}" type="button" data-ajn-motion="48"
             data-tip-title="Cinema (48 fps)"
-            data-tip="Balanced 2x cadence (48 fps on 24p anime) while keeping TemporalFix + full Balanced FP16 4K AI active.">
+            data-tip="Smooth 2x motion (48 fps on 24p anime) — runs cleanly in full Eye Candy 6K and 4K looks.">
             48 fps<span class="ajn-seg-sub">2x Cinema</span>
           </button>
           <button class="ajn-seg-btn ${motionMode === "60" ? "selected" : ""}" type="button" data-ajn-motion="60"
             data-tip-title="Smooth (60 fps)"
-            data-tip="Higher 2.5x smoothness (60 fps on 24p anime) using RIFE 4.26 Heavy + full Balanced FP16 4K AI (TemporalFix off).">
+            data-tip="Higher 2.5x smoothness (60 fps on 24p anime) using RIFE 4.26 Heavy — runs in full Eye Candy 6K and 4K looks.">
             60 fps<span class="ajn-seg-sub">2.5x Smooth</span>
           </button>
           <button class="ajn-seg-btn ${motionMode === "120" && !isCustom3xOnHighHz ? "selected" : ""}" type="button" data-ajn-motion="120"
@@ -366,35 +373,38 @@
         </div>
 
         <div class="ajn-sub-label"><span>AI Upscaler</span>${aiEngine === "CUSTOM" ? '<span class="ajn-badge accent">Custom Slot 12</span>' : ""}</div>
-        <div class="ajn-seg-row four">
-          <button class="ajn-seg-btn ${aiEngine === "NATURAL" ? "selected" : ""}" type="button" data-ajn-engine="NATURAL"
-            data-tip-title="V3.1 Natural AI"
-            data-tip="Rebuilds 4K detail faithfully (full 16-bit 4:4:4 color) while preserving soft shading, natural backgrounds, and original line texture.">Natural</button>
-          <button class="ajn-seg-btn ${aiEngine === "SHARP" ? "selected" : ""}" type="button" data-ajn-engine="SHARP"
-            data-tip-title="V3.1 Sharp AI"
-            data-tip="Crisper 4K neural upscaler (full 16-bit 4:4:4 color) that pulls out tighter outlines and finer details before any polish shaders run.">Sharp</button>
+        <div class="ajn-seg-row three">
           <button class="ajn-seg-btn ${aiEngine === "SUPERSAMPLE_6K" ? "selected" : ""}" type="button" data-ajn-engine="SUPERSAMPLE_6K"
-            data-tip-title="6K Restore AI (24 fps)"
-            data-tip="Renders 1080p anime up to 6K (5K on 720p) before downscaling back to 4K for zero-jaggy vector lines and sharper older Blu-rays. Runs at native 24 fps.">6K Restore</button>
+            data-tip-title="Eye Candy 6K AI (24–60 fps)"
+            data-tip="Dual-stage 6K neural pipeline (IllustrationJaNai V3 Denoise -> V3.1 Sharp at 5760x3240) downscaled cleanly to 4K for spotless cel surfaces and anti-aliased thin lines at 24, 48, or 60 fps.">Eye Candy 6K</button>
+          <button class="ajn-seg-btn ${aiEngine === "DEEP_REMASTER_6K" ? "selected" : ""}" type="button" data-ajn-engine="DEEP_REMASTER_6K"
+            data-tip-title="Deep Remaster 6K AI (24 fps)"
+            data-tip="Heavy APISR neural reconstruction -> V3.1 Sharp 6K + TemporalFix s3. Redraws blurry 2000s classics like Death Note into crisp 4K studio quality at native 24 fps.">Deep Remaster 6K</button>
+          <button class="ajn-seg-btn ${aiEngine === "SHARP" ? "selected" : ""}" type="button" data-ajn-engine="SHARP"
+            data-tip-title="V3.1 Sharp 4K AI"
+            data-tip="Ultra-fast 4K neural upscaler built for every frame rate up to 120 fps.">Sharp 4K</button>
+          <button class="ajn-seg-btn ${aiEngine === "NATURAL" ? "selected" : ""}" type="button" data-ajn-engine="NATURAL"
+            data-tip-title="V3.1 Natural 4K AI"
+            data-tip="Rebuilds 4K detail faithfully while preserving soft shading, painted backgrounds, and original line texture.">Natural 4K</button>
           <button class="ajn-seg-btn ${aiEngine === "OFF" ? "selected" : ""}" type="button" data-ajn-engine="OFF"
             data-tip-title="Shaders Only / AI Off"
-            data-tip="Skips AnimeJaNai upscaling so classic Anime4K shaders or the raw video run directly. Your Motion Smoothness setting still works here.">Off / Shaders</button>
+            data-tip="Skips CUDA AI upscaling so ArtCNN GPU shaders or the raw video run directly. Motion smoothing still works here.">Off / Shaders</button>
         </div>
 
         <div class="ajn-sub-label"><span>Line &amp; Detail Polish</span></div>
         <div class="ajn-seg-row four">
+          <button class="ajn-seg-btn ${shaderStyle === "EYE_CANDY" ? "selected" : ""}" type="button" data-ajn-shader="EYE_CANDY"
+            data-tip-title="Eye Candy Polish (Recommended)"
+            data-tip="Triple multi-scale whisper-thinning (zero thick ink darkening), edge-stopping 4K depth sculpting, and clean selective optical glow.">Eye Candy</button>
+          <button class="ajn-seg-btn ${shaderStyle === "CRISP_SILK" ? "selected" : ""}" type="button" data-ajn-shader="CRISP_SILK"
+            data-tip-title="Crisp Silk (Zero Glow)"
+            data-tip="Triple multi-scale whisper-thinning and 4K sculpted depth with zero optical glow — razor-clean modern edges.">Crisp Silk</button>
+          <button class="ajn-seg-btn ${shaderStyle === "ARTCNN" ? "selected" : ""}" type="button" data-ajn-shader="ARTCNN"
+            data-tip-title="ArtCNN GPU Shaders"
+            data-tip="Modern ArtCNN neural GPU upscaler + triple whisper-thinning, sculpted depth, and selective glow. Automatically turns CUDA AI off so it works on any GPU.">ArtCNN GPU</button>
           <button class="ajn-seg-btn ${shaderStyle === "NONE" ? "selected" : ""}" type="button" data-ajn-shader="NONE"
             data-tip-title="AI Only (Shaders Off)"
-            data-tip="Pure neural upscaling only — leaves line thickness and flat textures 100% untouched.">AI Only</button>
-          <button class="ajn-seg-btn ${shaderStyle === "CLEAN_LINES" ? "selected" : ""}" type="button" data-ajn-shader="CLEAN_LINES"
-            data-tip-title="Clean + Lines Polish (4K & 6K)"
-            data-tip="4K-tuned non-local means denoise for spotless skin and skies, paired with crisp Anime4K detail restore, modern thin lines, and edge-only ink darkening.">Clean + Lines</button>
-          <button class="ajn-seg-btn ${shaderStyle === "LINES_ONLY" ? "selected" : ""}" type="button" data-ajn-shader="LINES_ONLY"
-            data-tip-title="Lines Only Polish"
-            data-tip="Zero-smoothing sharpness for clean modern anime: crisp Anime4K detail restore, thin lines, and edge-only ink darkening that leaves flat skin untouched.">Lines Only</button>
-          <button class="ajn-seg-btn ${shaderStyle === "ANIME4K" ? "selected" : ""}" type="button" data-ajn-shader="ANIME4K"
-            data-tip-title="Anime4K HQ Shaders (11-Pass)"
-            data-tip="Classic 11-pass Anime4K HQ shader stack (nlmeans + double Anime4K CNN + triple line thinning). Automatically turns AI Upscaler off so shaders upscale from source resolution.">Anime4K</button>
+            data-tip="Pure neural upscaling only — leaves line thickness and shading 100% untouched.">AI Only</button>
         </div>
 
         <div class="ajn-sub-label"><span>Color &amp; Contrast Look</span></div>
@@ -403,16 +413,15 @@
             data-tip-title="Reference Studio Color"
             data-tip="Zero color grading — displays exact original studio contrast, brightness, and saturation.">Reference</button>
           <button class="ajn-seg-btn ${colorLook === "CINEMA" ? "selected" : ""}" type="button" data-ajn-color="CINEMA"
-            data-tip-title="Cinema (Recommended)"
-            data-tip="Deeper mid-shadows, crisp contrast, and richer color tuned to preserve near-black OLED shadow steps without clipping skin tones or bright clouds.">Cinema</button>
+            data-tip-title="Cinema OLED (Recommended)"
+            data-tip="Perceptual OKLab 4K OLED mastering: deep sleek blacks, clean luminous midtones, richer color depth, and protected natural skin tones.">Cinema OLED</button>
           <button class="ajn-seg-btn ${colorLook === "DEEP_CONTRAST" ? "selected" : ""}" type="button" data-ajn-color="DEEP_CONTRAST"
             data-tip-title="Deep Contrast"
-            data-tip="Stronger ink contrast and deeper blacks for bold stylized animation.">Deep Contrast</button>
+            data-tip="Adds a deeper moody shadow curve on top of Cinema OLED for dramatic stylized animation.">Deep Contrast</button>
           <button class="ajn-seg-btn ${colorLook === "VIVID_OLED" ? "selected" : ""}" type="button" data-ajn-color="VIVID_OLED"
             data-tip-title="Vivid OLED"
-            data-tip="Rich saturation and deeper contrast built to make bright anime colors and effects pop on OLED displays.">Vivid OLED</button>
+            data-tip="Perceptual OKLab high-vibrancy OLED mastering with jewel-toned shadow richness and natural skin protection.">Vivid OLED</button>
         </div>
-        ${s.oledSdrMode === "HDR_EXPANSION" && colorLook !== "REFERENCE" ? `<div class="ajn-row-hint" style="margin-top:4px;">HDR Boost is active — Color Look adjusts saturation only so contrast &amp; highlights don't double-boost.</div>` : ""}
       </div>
 
       <div class="ajn-section">
@@ -422,13 +431,13 @@
         <div class="ajn-seg-row three">
           <button class="ajn-seg-btn ${s.oledSdrMode === "ACCURATE_SDR" ? "selected" : ""}" type="button" data-ajn-oled="ACCURATE_SDR"
             data-tip-title="Accurate SDR"
-            data-tip="Standard SDR video output without extra gamma or HDR stretching.">Accurate SDR</button>
+            data-tip="Standard SDR video output without extra gamma or HDR expansion.">Accurate SDR</button>
           <button class="ajn-seg-btn ${s.oledSdrMode === "POWER22_SDR" ? "selected" : ""}" type="button" data-ajn-oled="POWER22_SDR"
             data-tip-title="Pure 2.2 Blacks (Recommended)"
             data-tip="Fixes Windows HDR's slightly washed-out gray shadows so OLED blacks stay deep and true without blowing out bright whites.">Pure 2.2 Blacks</button>
           <button class="ajn-seg-btn ${s.oledSdrMode === "HDR_EXPANSION" ? "selected" : ""}" type="button" data-ajn-oled="HDR_EXPANSION"
-            data-tip-title="HDR Boost (Calibrated)"
-            data-tip="Expands highlights into HDR anchored to your Windows SDR brightness slider (${sdrWhiteNits > 0 ? sdrWhiteNits + " nits detected" : "auto"}) so normal scenes match desktop SDR while fire and sunlight glow.">HDR Boost</button>
+            data-tip-title="Highlight HDR (Specular Only)"
+            data-tip="Highlight-only OLED HDR anchored to your Windows SDR white (${sdrWhiteNits > 0 ? sdrWhiteNits + " nits detected" : "auto"}): keeps faces and dialogue calm SDR while sunlight, fire, and neon glow in HDR.">Highlight HDR</button>
         </div>
 
         ${s.oledSdrMode === "HDR_EXPANSION" ? `
@@ -474,18 +483,18 @@
         ${!s.runtimeReady ? (
           s.isNvidiaGpu !== false
             ? `<div class="ajn-hdr-banner">
-                 <div><strong>AI Upscaling Engine not installed yet.</strong> Download the verified CUDA engine &amp; neural models (~240 MB) once to unlock 4K/6K anime upscaling and RIFE motion smoothing.</div>
+                 <div><strong>AI Upscaling Engine not installed yet.</strong> Download the verified CUDA engine &amp; neural models (~320 MB) once to unlock Eye Candy 6K, Deep Remaster 6K, and RIFE motion smoothing.</div>
                  ${s.installPhase === "installing"
                    ? `<div class="ajn-row-hint" style="margin-top:6px;">${escapeHtml(s.installMessage || "Installing...")} (${Number(s.installProgress || 0)}%)</div>`
                    : `${s.installPhase === "failed" && s.installError ? `<div class="ajn-row-hint" style="color:#fca5a5;margin-top:4px;">${escapeHtml(s.installError)}</div>` : ""}
                       <button class="panel-button primary" type="button" data-ajn-action="installRuntime" style="margin-top:6px;"
                         data-tip-title="Install AI Upscaling Engine"
-                        data-tip="Downloads and verifies the official CUDA inference engine, V3.1 neural models, and RIFE motion models automatically.">
-                        ${s.installPhase === "failed" ? "Retry AI Engine Install" : "Install AI Engine (~240 MB)"}
+                        data-tip="Downloads and verifies the official CUDA inference engine, 4K/6K neural models, and RIFE motion models automatically.">
+                        ${s.installPhase === "failed" ? "Retry AI Engine Install" : "Install AI Engine (~320 MB)"}
                       </button>`}
                </div>`
             : `<div class="ajn-row-hint">Running standard native playback. AnimeJaNai CUDA AI upscaling requires an NVIDIA RTX GPU.</div>`
-        ) : `<div class="ajn-row-hint">Running native D3D11 HDR10 output. Switch to AnimeJaNai Ultra below for 4K/6K AI anime upscaling, Ultra Remaster &amp; Precision 4K looks, and RIFE motion smoothing.</div>`}
+        ) : `<div class="ajn-row-hint">Running native D3D11 HDR10 output. Switch to AnimeJaNai Ultra below for Eye Candy 6K, Deep Remaster 6K, perceptual OLED mastering, and RIFE motion smoothing.</div>`}
       </div>`}
 
       <details class="ajn-details" id="ajnDetailsPipeline" ${!isAjn || advancedOpen ? "open" : ""}>
@@ -495,7 +504,7 @@
           <div class="ajn-seg-row">
             <button class="ajn-seg-btn ${isAjn ? "selected" : ""}" type="button" data-ajn-pipeline="ANIME_JANAI" ${!s.runtimeReady ? "disabled" : ""}
               data-tip-title="AnimeJaNai Ultra Pipeline"
-              data-tip="${s.runtimeReady ? "Uses CUDA + Vulkan for real-time 4K/6K AI anime upscaling, Clean + Lines & Lines Only shaders, and RIFE motion smoothing." : "Install the AI Upscaling Engine above first (requires an NVIDIA RTX GPU)."}">AnimeJaNai Ultra</button>
+              data-tip="${s.runtimeReady ? "Uses CUDA + Vulkan for real-time 6K/4K AI anime upscaling, Eye Candy whisper-thin lines, OLED mastering, and RIFE motion smoothing." : "Install the AI Upscaling Engine above first (requires an NVIDIA RTX GPU)."}">AnimeJaNai Ultra</button>
             <button class="ajn-seg-btn ${!isAjn ? "selected" : ""}" type="button" data-ajn-pipeline="STANDARD_RTX"
               data-tip-title="Standard / RTX Pipeline"
               data-tip="Uses native Windows D3D11 HDR10 passthrough and NVIDIA RTX Video — best for live-action movies and native 4K HDR.">Standard / RTX</button>
@@ -507,10 +516,12 @@
           <div class="ajn-row" data-tip-title="Custom Upscale Model" data-tip="Choose the exact AnimeJaNai V3.1 neural network for Custom Slot 12.">
             <div class="ajn-row-label">Upscale Model</div>
             <select class="ajn-select" id="ajnCustomModel">
-              <option value="2x_AnimeJaNai_HD_V3.1_Balanced_SPANF3_b8f64_unshuffle_fp16" ${s.customModel === "2x_AnimeJaNai_HD_V3.1_Balanced_SPANF3_b8f64_unshuffle_fp16" ? "selected" : ""}>V3.1 Natural (Balanced)</option>
               <option value="2x_AnimeJaNai_HD_V3.1Sharp1_Balanced_SPANF3_b8f64_unshuffle_fp16" ${s.customModel === "2x_AnimeJaNai_HD_V3.1Sharp1_Balanced_SPANF3_b8f64_unshuffle_fp16" ? "selected" : ""}>V3.1 Sharp (Balanced)</option>
-              <option value="2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16" ${s.customModel === "2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16" ? "selected" : ""}>V3.1 Natural (Perf)</option>
+              <option value="2x_AnimeJaNai_HD_V3.1_Balanced_SPANF3_b8f64_unshuffle_fp16" ${s.customModel === "2x_AnimeJaNai_HD_V3.1_Balanced_SPANF3_b8f64_unshuffle_fp16" ? "selected" : ""}>V3.1 Natural (Balanced)</option>
+              <option value="2x_IllustrationJaNai_V3denoise_SPAN_S_30k_fp16" ${s.customModel === "2x_IllustrationJaNai_V3denoise_SPAN_S_30k_fp16" ? "selected" : ""}>IllustrationJaNai V3 Denoise</option>
+              <option value="2x_APISR_RRDB_GAN_fp16" ${s.customModel === "2x_APISR_RRDB_GAN_fp16" ? "selected" : ""}>APISR RRDB GAN (Classics)</option>
               <option value="2x_AnimeJaNai_HD_V3.1Sharp1_Performance_SPANF3_b5f48_unshuffle_fp16" ${s.customModel === "2x_AnimeJaNai_HD_V3.1Sharp1_Performance_SPANF3_b5f48_unshuffle_fp16" ? "selected" : ""}>V3.1 Sharp (Perf)</option>
+              <option value="2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16" ${s.customModel === "2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16" ? "selected" : ""}>V3.1 Natural (Perf)</option>
             </select>
           </div>
           <div class="ajn-row" data-tip-title="TemporalFix" data-tip="Reads 7 neighboring frames to calm flickering/shimmering fine lines before upscaling. Off allows faster source-res high-FPS RIFE.">
@@ -603,15 +614,17 @@
         const key = target.dataset.ajnLook;
         postCommand({ action: "selectLookPreset", key });
         const title = target.dataset.tipTitle || key;
-        const suffix = key === "restore_6k" ? " (24 fps)" : "";
+        const suffix = key === "deep_remaster_6k" ? " (24 fps)" : "";
         showToast(`Look: ${title}${suffix}`);
         return;
       }
       if (target.dataset.ajnMotion) {
         const mode = target.dataset.ajnMotion;
-        const wasSupersample = appState && appState.aiEngine === "SUPERSAMPLE_6K";
+        const prevEngine = appState && appState.aiEngine;
         postCommand({ action: "setMotionMode", mode });
-        if (wasSupersample && mode !== "24") {
+        if (prevEngine === "DEEP_REMASTER_6K" && mode !== "24") {
+          showToast(mode === "120" ? `Motion: ${target.dataset.tipTitle || mode} (switched to 4K Sharp AI)` : `Motion: ${target.dataset.tipTitle || mode} (switched to Eye Candy 6K)`);
+        } else if (prevEngine === "SUPERSAMPLE_6K" && mode === "120") {
           showToast(`Motion: ${target.dataset.tipTitle || mode} (switched to 4K Sharp AI)`);
         } else {
           showToast(`Motion: ${target.dataset.tipTitle || mode}`);
@@ -620,12 +633,14 @@
       }
       if (target.dataset.ajnEngine) {
         const nextEngine = target.dataset.ajnEngine;
-        const wasAnime4k = appState && appState.shaderStyle === "ANIME4K";
+        const wasGpuOnly = appState && (appState.shaderStyle === "ARTCNN" || appState.shaderStyle === "ANIME4K");
         postCommand({ action: "setAiEngine", engine: nextEngine });
-        if (nextEngine === "SUPERSAMPLE_6K") {
-          showToast(wasAnime4k ? "6K Restore active (24 fps · Clean + Lines polish)" : "6K Restore active (24 fps)");
-        } else if (wasAnime4k && nextEngine !== "OFF") {
-          showToast("Switched Line Polish to Clean + Lines for 4K AI");
+        if (nextEngine === "DEEP_REMASTER_6K") {
+          showToast(wasGpuOnly ? "Deep Remaster 6K active (24 fps · Eye Candy polish)" : "Deep Remaster 6K active (24 fps)");
+        } else if (nextEngine === "SUPERSAMPLE_6K") {
+          showToast(wasGpuOnly ? "Eye Candy 6K active (Eye Candy polish)" : "Eye Candy 6K active");
+        } else if (wasGpuOnly && nextEngine !== "OFF") {
+          showToast("Switched Line Polish to Eye Candy for AI upscaling");
         }
         return;
       }
@@ -633,8 +648,8 @@
         const nextStyle = target.dataset.ajnShader;
         const hadAi = appState && appState.aiEngine && appState.aiEngine !== "OFF";
         postCommand({ action: "setShaderStyle", style: nextStyle });
-        if (nextStyle === "ANIME4K" && hadAi) {
-          showToast("Anime4K Shaders active (AI Upscaler switched off)");
+        if (nextStyle === "ARTCNN" && hadAi) {
+          showToast("ArtCNN GPU Shaders active (CUDA AI switched off)");
         }
         return;
       }

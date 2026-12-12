@@ -398,11 +398,11 @@ enum class TransferState {
     HdrBypass,
 };
 
-constexpr int kAnimeJaNaiMaxSlot = 13;
+constexpr int kAnimeJaNaiMaxSlot = 16;
 
 struct AnimeJaNaiSessionConfig {
     bool isAnimeJaNai = false;
-    int desiredSlot = 6;
+    int desiredSlot = 14;
     std::string ajiLibPath;
     std::string confPath;
     std::string modelDir;
@@ -416,10 +416,10 @@ struct AnimeJaNaiSessionConfig {
     bool debandEnabled = true;
     bool staticGrainEnabled = false;
     bool chromaCleanupEnabled = true;
-    std::string shaderStyle = "CLEAN_LINES";
+    std::string shaderStyle = "EYE_CANDY";
     std::string colorLook = "CINEMA";
     std::string oledSdrMode = "POWER22_SDR";
-    int oledTargetPeakNits = 400;
+    int oledTargetPeakNits = 550;
     std::string hdrExpansionToneMapper = "spline";
     bool preserveAssTypesetting = true;
     bool pipAutoBypass = true;
@@ -570,7 +570,7 @@ int queryMonitorSdrWhiteNitsNative(HWND hwnd) {
 }
 
 bool isAnimeUpscaleSlotActive(int slot) {
-    return (slot >= 1 && slot <= 8) || slot == 12 || slot == 13;
+    return (slot >= 1 && slot <= 8) || (slot >= 12 && slot <= 16);
 }
 
 COLORREF rgbIntToColorRef(jint rgb) {
@@ -2154,16 +2154,17 @@ private:
                                                             acceleratorSelf->togglePureReferenceAbFromShortcut();
                                                             return S_OK;
                                                         }
-                                                        if (acceleratorSelf->sessionConfig.isAnimeJaNai && virtualKey >= '1' && virtualKey <= '5') {
+                                                        if (acceleratorSelf->sessionConfig.isAnimeJaNai && virtualKey >= '1' && virtualKey <= '6') {
                                                             args->put_Handled(TRUE);
                                                             int presetIndex = (int)(virtualKey - '0');
                                                             static const char *kPresetNames[] = {
                                                                 "",
-                                                                "Ultra Remaster",
-                                                                "Precision 4K",
-                                                                "6K Restore (24 fps)",
+                                                                "Eye Candy 6K",
+                                                                "Deep Remaster 6K (24 fps)",
+                                                                "Eye Candy 4K",
+                                                                "Crisp Studio",
                                                                 "Reference",
-                                                                "Anime4K Shaders"
+                                                                "ArtCNN Shaders"
                                                             };
                                                             acceleratorSelf->showWebToast(std::string("Look: ") + kPresetNames[presetIndex]);
                                                             acceleratorSelf->sendPlayerStringEvent(
@@ -2688,6 +2689,8 @@ private:
         bool effChromaCleanup,
         bool effGrain,
         const std::string &effShaderStyle,
+        const std::string &effColorLook,
+        bool effSpecularHdr,
         bool aiUpscalingActive
     ) const {
         std::vector<std::string> paths;
@@ -2700,45 +2703,47 @@ private:
             addFile(joinShaderPath(sessionConfig.shaderDir, filename));
         };
 
-        if (effShaderStyle == "ANIME4K") {
-            addNamed("nlmeans.glsl");
-            addNamed("Anime4K_Clamp_Highlights.glsl");
-            addNamed("Anime4K_Restore_CNN_VL.glsl");
-            addNamed("Anime4K_Upscale_CNN_x2_VL.glsl");
-            addNamed("Anime4K_Restore_CNN_M.glsl");
-            addNamed("Anime4K_AutoDownscalePre_x2.glsl");
-            addNamed("Anime4K_AutoDownscalePre_x4.glsl");
-            addNamed("Anime4K_Upscale_CNN_x2_M.glsl");
-            addNamed("Anime4K_Thin_HQ.glsl");
-            addNamed("Anime4K_Thin_Fast.glsl");
-            addNamed("Anime4K_Thin_VeryFast.glsl");
-            if (effGrain) {
-                addNamed("Nuvio_StaticGrain_Output.glsl");
-            }
-            return paths;
-        }
-
-        // AnimeJaNai AI outputs 3840x2160 yuv444p16 (full 4:4:4 chroma), where CfL_Prediction's
-        // CHROMA.w < LUMA.w guard skips every frame. Only attach CfL_Prediction on non-AI 4:2:0 paths.
+        // AnimeJaNai AI outputs full 4:4:4 chroma; only attach CfL_Prediction on non-AI 4:2:0 paths.
         if (effChromaCleanup && !aiUpscalingActive) {
             addNamed("CfL_Prediction.glsl");
         }
 
-        if (effShaderStyle == "CLEAN_LINES") {
-            addNamed("Nuvio_NLMeans_4K.glsl");
-            addNamed("Nuvio_Clamp_Highlights_4K.glsl");
-            addNamed("Anime4K_Restore_CNN_M.glsl");
-            addNamed("Nuvio_Thin_Clean_HQ.glsl");
-            addNamed("Nuvio_Darken_Clean_HQ.glsl");
-        } else if (effShaderStyle == "LINES_ONLY") {
-            addNamed("Nuvio_Clamp_Highlights_4K.glsl");
-            addNamed("Anime4K_Restore_CNN_M.glsl");
-            addNamed("Nuvio_Thin_Clean_HQ.glsl");
-            addNamed("Nuvio_Darken_Clean_HQ.glsl");
+        if (effShaderStyle == "ARTCNN" || effShaderStyle == "ANIME4K") {
+            // Modern ArtCNN neural GPU upscaler + triple multi-scale whisper-thinning + 4K sculpted depth & glow.
+            addNamed("ArtCNN_C4F32_DN.glsl");
+            addNamed("Anime4K_Thin_HQ.glsl");
+            addNamed("Anime4K_Thin_Fast.glsl");
+            addNamed("Anime4K_Thin_VeryFast.glsl");
+            addNamed("Nuvio_SculptDepth_4K.glsl");
+            addNamed("Nuvio_CinemaGlow_4K.glsl");
+        } else if (effShaderStyle == "EYE_CANDY" || effShaderStyle == "CLEAN_LINES") {
+            // Signature Nuvio Eye Candy stack: triple multi-scale whisper-thinning (at 6K/4K MAIN)
+            // + 4K output sculpted depth + clean selective optical glow (zero thick line darkening).
+            addNamed("Anime4K_Thin_HQ.glsl");
+            addNamed("Anime4K_Thin_Fast.glsl");
+            addNamed("Anime4K_Thin_VeryFast.glsl");
+            addNamed("Nuvio_SculptDepth_4K.glsl");
+            addNamed("Nuvio_CinemaGlow_4K.glsl");
+        } else if (effShaderStyle == "CRISP_SILK" || effShaderStyle == "LINES_ONLY") {
+            // Pure whisper-thin linework & sculpted depth with zero optical glow.
+            addNamed("Anime4K_Thin_HQ.glsl");
+            addNamed("Anime4K_Thin_Fast.glsl");
+            addNamed("Anime4K_Thin_VeryFast.glsl");
+            addNamed("Nuvio_SculptDepth_4K.glsl");
         }
 
-        // Static film grain hooks OUTPUT (after all denoising, CNN restore, thinning, and darkening)
-        // so it never feeds frozen noise into sharpening or line-darkening passes.
+        // Perceptual OKLab 4K OLED mastering (protects skin tones, anchors true OLED blacks).
+        if (effColorLook == "CINEMA" || effColorLook == "DEEP_CONTRAST") {
+            addNamed("Nuvio_OKLab_CinemaOLED_4K.glsl");
+        } else if (effColorLook == "VIVID_OLED") {
+            addNamed("Nuvio_OKLab_VividOLED_4K.glsl");
+        }
+
+        // Highlight-Only OLED HDR expander (//!HOOK LINEAR — untouched 0..78% SDR, radiant specular highlights).
+        if (effSpecularHdr) {
+            addNamed("Nuvio_SpecularHDR_OLED.glsl");
+        }
+
         if (effGrain) {
             addNamed("Nuvio_StaticGrain_Output.glsl");
         }
@@ -2759,7 +2764,7 @@ private:
         std::string shaderStyle;
         std::string colorLook;
         std::string sdrMode;
-        int peakNits = 400;
+        int peakNits = 550;
         std::string toneMapper;
         {
             std::lock_guard<std::mutex> lock(animeMutex);
@@ -2782,12 +2787,15 @@ private:
         const bool effGrain = !pureRef && allowShaders && grain;
         const bool effChroma = !pureRef && allowShaders && chromaCleanup;
         const std::string effStyle = (!pureRef && allowShaders) ? shaderStyle : "NONE";
+        const std::string effColorLook = (!pureRef && confirmedSdr) ? colorLook : "REFERENCE";
+        const bool effSpecularHdr = !pureRef && confirmedSdr && (sdrMode == "HDR_EXPANSION");
         std::vector<std::string> shaderPaths = (!pureRef && allowShaders)
-            ? buildAnimeJaNaiShaderPaths(effChroma, effGrain, effStyle, aiUpscalingActive)
+            ? buildAnimeJaNaiShaderPaths(effChroma, effGrain, effStyle, effColorLook, effSpecularHdr, aiUpscalingActive)
             : std::vector<std::string>{};
 
         std::ostringstream shaderKey;
-        shaderKey << (effDeband ? "1" : "0") << "|" << (effGrain ? "1" : "0") << "|" << effStyle;
+        shaderKey << (effDeband ? "1" : "0") << "|" << (effGrain ? "1" : "0") << "|"
+                  << effStyle << "|" << effColorLook << "|" << (effSpecularHdr ? "1" : "0");
         for (const auto &p : shaderPaths) shaderKey << "|" << p;
         std::string nextShaderSpec = shaderKey.str();
 
@@ -2819,30 +2827,21 @@ private:
                 if (effDeband) {
                     setMpvPropertyStringCheckedLocked("deband", "yes");
                     setMpvPropertyStringCheckedLocked("deband-iterations", "2");
-                    setMpvPropertyStringCheckedLocked("deband-threshold", effStyle == "ANIME4K" ? "45" : "48");
+                    setMpvPropertyStringCheckedLocked("deband-threshold", "42");
                     setMpvPropertyStringCheckedLocked("deband-range", "16");
-                    setMpvPropertyStringCheckedLocked("deband-grain", (effStyle == "ANIME4K" && !effGrain) ? "20" : "0");
+                    setMpvPropertyStringCheckedLocked("deband-grain", "0");
                 } else {
                     setMpvPropertyStringCheckedLocked("deband", "no");
                 }
-                if (effStyle == "ANIME4K") {
-                    setMpvPropertyStringCheckedLocked("scale", "ewa_lanczos");
-                    setMpvPropertyStringCheckedLocked("cscale", "ewa_lanczos");
-                    setMpvPropertyStringCheckedLocked("scale-blur", "1.05");
-                    setMpvPropertyStringCheckedLocked("scale-antiring", "0.7");
-                    setMpvPropertyStringCheckedLocked("cscale-antiring", "0.7");
-                    setMpvPropertyStringCheckedLocked("sigmoid-upscaling", "yes");
-                } else {
-                    setMpvPropertyStringCheckedLocked("scale", "lanczos");
-                    setMpvPropertyStringCheckedLocked("cscale", "spline36");
-                    setMpvPropertyStringCheckedLocked("dscale", "ewa_lanczossharp");
-                    setMpvPropertyStringCheckedLocked("correct-downscaling", "yes");
-                    setMpvPropertyStringCheckedLocked("linear-downscaling", "no");
-                    setMpvPropertyStringCheckedLocked("scale-blur", "0");
-                    setMpvPropertyStringCheckedLocked("scale-antiring", "0");
-                    setMpvPropertyStringCheckedLocked("cscale-antiring", "0");
-                    setMpvPropertyStringCheckedLocked("sigmoid-upscaling", "yes");
-                }
+                setMpvPropertyStringCheckedLocked("scale", "ewa_lanczossharp");
+                setMpvPropertyStringCheckedLocked("cscale", "spline36");
+                setMpvPropertyStringCheckedLocked("dscale", "ewa_lanczossharp");
+                setMpvPropertyStringCheckedLocked("correct-downscaling", "yes");
+                setMpvPropertyStringCheckedLocked("linear-downscaling", "no");
+                setMpvPropertyStringCheckedLocked("scale-blur", "0");
+                setMpvPropertyStringCheckedLocked("scale-antiring", "0");
+                setMpvPropertyStringCheckedLocked("cscale-antiring", "0");
+                setMpvPropertyStringCheckedLocked("sigmoid-upscaling", "yes");
                 const char *clrCmd[] = {"change-list", "glsl-shaders", "clr", "", nullptr};
                 mpvApi().command(mpv, clrCmd);
                 for (const auto &shaderPath : shaderPaths) {
@@ -2882,11 +2881,13 @@ private:
                         setMpvPropertyStringCheckedLocked("hdr-reference-white", refWhiteStr.c_str());
                         setMpvPropertyStringCheckedLocked("target-peak", peakStr.c_str());
                         setMpvPropertyStringCheckedLocked("target-contrast", "inf");
-                        setMpvPropertyStringCheckedLocked("inverse-tone-mapping", "yes");
+                        // Highlight-only HDR is performed in linear light by Nuvio_SpecularHDR_OLED.glsl
+                        // so 0..78% faces/dialogue remain calm SDR while specular peaks glow cleanly.
+                        setMpvPropertyStringCheckedLocked("inverse-tone-mapping", "no");
                         setMpvPropertyStringCheckedLocked("hdr-compute-peak", "no");
                         setMpvPropertyStringCheckedLocked("gamut-mapping-mode", "perceptual");
                         setMpvPropertyStringCheckedLocked("tone-mapping", effToneMapper.c_str());
-                        setMpvPropertyStringCheckedLocked("treat-srgb-as-power22", "auto");
+                        setMpvPropertyStringCheckedLocked("treat-srgb-as-power22", "output");
                     } else if (sdrMode == "POWER22_SDR") {
                         setMpvPropertyStringCheckedLocked("target-colorspace-hint", "yes");
                         setMpvPropertyStringCheckedLocked("target-colorspace-hint-mode", "source");
@@ -2915,27 +2916,12 @@ private:
                         setMpvPropertyStringCheckedLocked("treat-srgb-as-power22", "auto");
                     }
 
-                    // Never stack positive contrast/brightness/gamma boosts before inverse tone mapping in HDR Boost.
+                    // Perceptual OKLab shaders handle CINEMA and VIVID_OLED cleanly with zero RGB clipping.
+                    // DEEP_CONTRAST layers a subtle deeper shadow curve on top of Cinema OLED.
                     int contrastVal = 0;
                     int brightnessVal = 0;
                     int saturationVal = 0;
-                    int gammaVal = 0;
-                    if (colorLook == "CINEMA") {
-                        contrastVal = isHdrBoost ? 0 : 1;
-                        brightnessVal = 0;
-                        saturationVal = 6;
-                        gammaVal = isHdrBoost ? 0 : -3;
-                    } else if (colorLook == "DEEP_CONTRAST") {
-                        contrastVal = isHdrBoost ? 0 : 2;
-                        brightnessVal = isHdrBoost ? 0 : -6;
-                        saturationVal = 2;
-                        gammaVal = isHdrBoost ? 0 : 2;
-                    } else if (colorLook == "VIVID_OLED") {
-                        contrastVal = isHdrBoost ? 0 : 2;
-                        brightnessVal = isHdrBoost ? 0 : -1;
-                        saturationVal = 14;
-                        gammaVal = isHdrBoost ? 0 : -3;
-                    }
+                    int gammaVal = (!isHdrBoost && colorLook == "DEEP_CONTRAST") ? -4 : 0;
                     setMpvPropertyStringCheckedLocked("contrast", std::to_string(contrastVal).c_str());
                     setMpvPropertyStringCheckedLocked("brightness", std::to_string(brightnessVal).c_str());
                     setMpvPropertyStringCheckedLocked("saturation", std::to_string(saturationVal).c_str());
