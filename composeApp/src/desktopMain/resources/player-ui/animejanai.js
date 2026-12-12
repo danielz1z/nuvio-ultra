@@ -25,6 +25,9 @@
 
   const SHADER_LABELS = {
     NONE: "AI Only",
+    KAI_GLOW: "Kai Glow",
+    KAI_INK: "Kai Ink",
+    KAI_HQ: "Kai HQ",
     EYE_CANDY: "Eye Candy",
     CRISP_SILK: "Crisp Silk",
     ARTCNN: "ArtCNN GPU",
@@ -36,6 +39,7 @@
   const COLOR_LABELS = {
     REFERENCE: "Reference",
     CINEMA: "Cinema OLED",
+    KAI: "Kai",
     DEEP_CONTRAST: "Deep Contrast",
     VIVID_OLED: "Vivid OLED",
   };
@@ -74,6 +78,7 @@
       s.customTemporalFix || "s1",
       s.customRifeFactor || "2x",
       Boolean(s.runtimeReady),
+      s.fullDeepRemaster,
       Boolean(s.isNvidiaGpu),
       s.installPhase || "idle",
       Number(s.installProgress || 0),
@@ -240,8 +245,8 @@
     const outFmtLower = String(st.outFormat || "").toLowerCase();
     const aiOutputs444 = outFmtLower
       ? outFmtLower.includes("444")
-      : (!pureRef && isAjn && aiEngine !== "OFF" && activeSlot !== 0 && (activeSlot <= 8 || (activeSlot >= 12 && activeSlot <= 16)));
-    const isDeepRemaster24p = aiEngine === "DEEP_REMASTER_6K";
+      : (!pureRef && isAjn && aiEngine !== "OFF" && activeSlot !== 0 && (activeSlot <= 8 || (activeSlot >= 12 && activeSlot <= 17)));
+    const isDeepRemaster = aiEngine === "DEEP_REMASTER_6K";
     const isEyeCandy6k = aiEngine === "SUPERSAMPLE_6K";
     const refreshHz = Number(s.displayRefreshHz || 240);
     const isMidHighHz = refreshHz >= 135 && refreshHz <= 170;
@@ -286,9 +291,9 @@
       const hotkeyHtml = p.shortcutNumber >= 1 && p.shortcutNumber <= 9
         ? `<span class="ajn-hotkey">Ctrl+Shift+${p.shortcutNumber}</span>`
         : "";
-      const badgeCls = p.key === "eye_candy_6k"
+      const badgeCls = p.key === "kai_glow_6k"
         ? "ok"
-        : (p.key === "deep_remaster_6k" || p.key === "eye_candy_4k" ? "accent" : "");
+        : (p.key === "deep_remaster_6k" || p.key === "deep_neutral_6k" ? "accent" : "");
       return `
         <button class="ajn-preset-card ${selected ? "selected" : ""}" type="button"
           data-ajn-look="${escapeHtml(p.key)}"
@@ -330,6 +335,7 @@
           </div>
           <button class="ajn-toggle" type="button" role="switch" aria-checked="${pureRef ? "true" : "false"}" data-ajn-toggle="pureReference"></button>
         </div>
+        ${isDeepRemaster && s.fullDeepRemaster === false ? '<div class="ajn-hdr-banner">Deep Remaster is using a fallback. Install the complete AI engine for full restoration.</div>' : ""}
         <div class="ajn-preset-list">${lookCardsHtml}</div>
       </div>
 
@@ -338,11 +344,11 @@
           <span>Motion Smoothness</span>
           ${isCustom3xOnHighHz
             ? '<span class="ajn-badge accent">Custom: 72 fps (3x)</span>'
-            : (isDeepRemaster24p
-              ? '<span class="ajn-badge warn">24 fps for Deep Remaster 6K</span>'
+            : (isDeepRemaster
+              ? '<span class="ajn-badge accent">Deep Remaster 6K</span>'
               : (isEyeCandy6k ? '<span class="ajn-badge ok">24 / 48 / 60 fps in 6K</span>' : '<span class="ajn-badge ok">Works with 4K looks</span>'))}
         </div>
-        <div class="ajn-seg-row four">
+        <div class="ajn-seg-row ${isDeepRemaster ? "" : "four"}">
           <button class="ajn-seg-btn ${motionMode === "24" ? "selected" : ""}" type="button" data-ajn-motion="24"
             data-tip-title="Native (24 fps)"
             data-tip="Keeps native source cadence (24 fps on standard anime) with zero motion interpolation. Keeps TemporalFix active so fine lines stay rock-steady.">
@@ -350,10 +356,10 @@
           </button>
           <button class="ajn-seg-btn ${motionMode === "48" ? "selected" : ""}" type="button" data-ajn-motion="48"
             data-tip-title="Cinema (48 fps)"
-            data-tip="Smooth 2x motion (48 fps on 24p anime) — runs cleanly in full Eye Candy 6K and 4K looks.">
-            48 fps<span class="ajn-seg-sub">2x Cinema</span>
+            data-tip="${isDeepRemaster ? "Doubles motion after full restoration. Experimental at 6K. Check dropped frames in Stats." : "Adds one frame between each pair of source frames for 48 fps on 24p anime."}">
+            48 fps<span class="ajn-seg-sub">${isDeepRemaster ? "2× Experimental" : "2× Cinema"}</span>
           </button>
-          <button class="ajn-seg-btn ${motionMode === "60" ? "selected" : ""}" type="button" data-ajn-motion="60"
+          ${isDeepRemaster ? "" : `<button class="ajn-seg-btn ${motionMode === "60" ? "selected" : ""}" type="button" data-ajn-motion="60"
             data-tip-title="Smooth (60 fps)"
             data-tip="Higher 2.5x smoothness (60 fps on 24p anime) using RIFE 4.26 Heavy — runs in full Eye Candy 6K and 4K looks.">
             60 fps<span class="ajn-seg-sub">2.5x Smooth</span>
@@ -362,7 +368,7 @@
             data-tip-title="Ultra (${ultraFpsLabel})"
             data-tip="${escapeHtml(ultraFpsTip)}">
             ${ultraFpsLabel}<span class="ajn-seg-sub">${ultraFpsSub}</span>
-          </button>
+          </button>`}
         </div>
       </div>
 
@@ -378,8 +384,8 @@
             data-tip-title="Eye Candy 6K AI (24–60 fps)"
             data-tip="Dual-stage 6K neural pipeline (IllustrationJaNai V3 Denoise -> V3.1 Sharp at 5760x3240) downscaled cleanly to 4K for spotless cel surfaces and anti-aliased thin lines at 24, 48, or 60 fps.">Eye Candy 6K</button>
           <button class="ajn-seg-btn ${aiEngine === "DEEP_REMASTER_6K" ? "selected" : ""}" type="button" data-ajn-engine="DEEP_REMASTER_6K"
-            data-tip-title="Deep Remaster 6K AI (24 fps)"
-            data-tip="Heavy APISR neural reconstruction -> V3.1 Sharp 6K + TemporalFix s3. Redraws blurry 2000s classics like Death Note into crisp 4K studio quality at native 24 fps.">Deep Remaster 6K</button>
+            data-tip-title="Deep Remaster 6K AI"
+            data-tip="Restores soft detail using the full Deep Remaster process. Optional 2× motion runs after restoration.">Deep Remaster 6K</button>
           <button class="ajn-seg-btn ${aiEngine === "SHARP" ? "selected" : ""}" type="button" data-ajn-engine="SHARP"
             data-tip-title="V3.1 Sharp 4K AI"
             data-tip="Ultra-fast 4K neural upscaler built for every frame rate up to 120 fps.">Sharp 4K</button>
@@ -392,9 +398,15 @@
         </div>
 
         <div class="ajn-sub-label"><span>Line &amp; Detail Polish</span></div>
-        <div class="ajn-seg-row four">
+        <div class="ajn-seg-row three">
+          <button class="ajn-seg-btn ${shaderStyle === "KAI_GLOW" ? "selected" : ""}" type="button" data-ajn-shader="KAI_GLOW"
+            data-tip-title="Kai Glow" data-tip="Smooths quiet patches of color and lets highlights spill gently into the surrounding picture.">Kai Glow</button>
+          <button class="ajn-seg-btn ${shaderStyle === "KAI_INK" ? "selected" : ""}" type="button" data-ajn-shader="KAI_INK"
+            data-tip-title="Kai Ink" data-tip="Adds weight to the linework while keeping the light from Kai Glow.">Kai Ink</button>
+          <button class="ajn-seg-btn ${shaderStyle === "KAI_HQ" ? "selected" : ""}" type="button" data-ajn-shader="KAI_HQ"
+            data-tip-title="Kai HQ" data-tip="Uses the original Anime4K HQ shaders directly on the video. Turns AI upscaling off.">Kai HQ</button>
           <button class="ajn-seg-btn ${shaderStyle === "EYE_CANDY" ? "selected" : ""}" type="button" data-ajn-shader="EYE_CANDY"
-            data-tip-title="Eye Candy Polish (Recommended)"
+            data-tip-title="Eye Candy Polish"
             data-tip="Triple multi-scale whisper-thinning (zero thick ink darkening), edge-stopping 4K depth sculpting, and clean selective optical glow.">Eye Candy</button>
           <button class="ajn-seg-btn ${shaderStyle === "CRISP_SILK" ? "selected" : ""}" type="button" data-ajn-shader="CRISP_SILK"
             data-tip-title="Crisp Silk (Zero Glow)"
@@ -408,7 +420,9 @@
         </div>
 
         <div class="ajn-sub-label"><span>Color &amp; Contrast Look</span></div>
-        <div class="ajn-seg-row four">
+        <div class="ajn-seg-row three">
+          <button class="ajn-seg-btn ${colorLook === "KAI" ? "selected" : ""}" type="button" data-ajn-color="KAI"
+            data-tip-title="Kai color" data-tip="Kai’s deeper shadows and richer color in SDR. With Highlight HDR only the color boost is applied.">Kai</button>
           <button class="ajn-seg-btn ${colorLook === "REFERENCE" ? "selected" : ""}" type="button" data-ajn-color="REFERENCE"
             data-tip-title="Reference Studio Color"
             data-tip="Zero color grading — displays exact original studio contrast, brightness, and saturation.">Reference</button>
@@ -456,14 +470,14 @@
           </select>
         </div>` : ""}
 
-        <div class="ajn-row" data-tip-title="Chroma Edge Cleanup (4:2:0 Only)" data-tip="${aiOutputs444 ? "AnimeJaNai 4K AI already outputs full-resolution 16-bit 4:4:4 color, so chroma cleanup isn't needed while AI is on. Keep this on so it automatically cleans 4:2:0 edges if you switch AI Off." : "Active now on 4:2:0 video — uses sharp luma outlines to clean red/blue chroma bleeding along anime lines."}">
+        ${shaderStyle === "KAI_HQ" ? "" : `<div class="ajn-row" data-tip-title="Chroma Edge Cleanup (4:2:0 Only)" data-tip="${aiOutputs444 ? "AnimeJaNai 4K AI already outputs full-resolution 16-bit 4:4:4 color, so chroma cleanup isn't needed while AI is on. Keep this on so it automatically cleans 4:2:0 edges if you switch AI Off." : "Active now on 4:2:0 video — uses sharp luma outlines to clean red/blue chroma bleeding along anime lines."}">
           <div>
             <div class="ajn-row-label">Chroma Edge Cleanup ${aiOutputs444 ? '<span class="ajn-badge ok" style="margin-left:4px;">4:4:4 Native</span>' : ""}</div>
             <div class="ajn-row-hint">${aiOutputs444 ? "AI already outputs full 4:4:4 color (auto-used when AI is off)" : "Active on 4:2:0 video — cleans color bleed along lines"}</div>
           </div>
           <button class="ajn-toggle" type="button" role="switch" aria-checked="${chromaCleanup ? "true" : "false"}" data-ajn-toggle="chromaCleanup"></button>
-        </div>
-        <div class="ajn-row" data-tip-title="Debanding" data-tip="Smooths out blocky stair-stepping in blue skies, sunsets, and dark gradient shadows common in compressed anime streams (zero added grain).">
+        </div>`}
+        <div class="ajn-row" data-tip-title="Debanding" data-tip="Smooths out blocky stair-stepping in blue skies, sunsets, and dark gradient shadows common in compressed anime streams.">
           <div>
             <div class="ajn-row-label">Debanding</div>
             <div class="ajn-row-hint">Smooths gradient stair-stepping in skies &amp; shadows</div>
@@ -614,7 +628,7 @@
         const key = target.dataset.ajnLook;
         postCommand({ action: "selectLookPreset", key });
         const title = target.dataset.tipTitle || key;
-        const suffix = key === "deep_remaster_6k" ? " (24 fps)" : "";
+        const suffix = (key === "deep_remaster_6k" || key === "deep_neutral_6k") ? " (24 fps)" : "";
         showToast(`Look: ${title}${suffix}`);
         return;
       }
@@ -622,9 +636,7 @@
         const mode = target.dataset.ajnMotion;
         const prevEngine = appState && appState.aiEngine;
         postCommand({ action: "setMotionMode", mode });
-        if (prevEngine === "DEEP_REMASTER_6K" && mode !== "24") {
-          showToast(mode === "120" ? `Motion: ${target.dataset.tipTitle || mode} (switched to 4K Sharp AI)` : `Motion: ${target.dataset.tipTitle || mode} (switched to Eye Candy 6K)`);
-        } else if (prevEngine === "SUPERSAMPLE_6K" && mode === "120") {
+        if (prevEngine === "SUPERSAMPLE_6K" && mode === "120") {
           showToast(`Motion: ${target.dataset.tipTitle || mode} (switched to 4K Sharp AI)`);
         } else {
           showToast(`Motion: ${target.dataset.tipTitle || mode}`);
@@ -633,10 +645,10 @@
       }
       if (target.dataset.ajnEngine) {
         const nextEngine = target.dataset.ajnEngine;
-        const wasGpuOnly = appState && (appState.shaderStyle === "ARTCNN" || appState.shaderStyle === "ANIME4K");
+        const wasGpuOnly = appState && (appState.shaderStyle === "KAI_HQ" || appState.shaderStyle === "ARTCNN" || appState.shaderStyle === "ANIME4K");
         postCommand({ action: "setAiEngine", engine: nextEngine });
         if (nextEngine === "DEEP_REMASTER_6K") {
-          showToast(wasGpuOnly ? "Deep Remaster 6K active (24 fps · Eye Candy polish)" : "Deep Remaster 6K active (24 fps)");
+          showToast(wasGpuOnly ? "Deep Remaster 6K active (Eye Candy polish)" : "Deep Remaster 6K active");
         } else if (nextEngine === "SUPERSAMPLE_6K") {
           showToast(wasGpuOnly ? "Eye Candy 6K active (Eye Candy polish)" : "Eye Candy 6K active");
         } else if (wasGpuOnly && nextEngine !== "OFF") {
@@ -648,8 +660,8 @@
         const nextStyle = target.dataset.ajnShader;
         const hadAi = appState && appState.aiEngine && appState.aiEngine !== "OFF";
         postCommand({ action: "setShaderStyle", style: nextStyle });
-        if (nextStyle === "ARTCNN" && hadAi) {
-          showToast("ArtCNN GPU Shaders active (CUDA AI switched off)");
+        if (["ARTCNN", "KAI_HQ"].includes(nextStyle) && hadAi) {
+          showToast(`${SHADER_LABELS[nextStyle]} active (AI upscaling off)`);
         }
         return;
       }

@@ -25,7 +25,7 @@ import kotlin.test.assertTrue
 class AnimeJaNaiUnitTest {
 
     @Test
-    fun configGeneratorUsesExactV351IniKeysAndAll12Slots() {
+    fun configGeneratorUsesExactV351IniKeysAndAllSlots() {
         val settings = AnimeJaNaiSettingsState()
         val conf240 = AnimeJaNaiConfigGenerator.generateConfigText(settings, displayRefreshHz = 240)
         assertTrue(conf240.contains("config_version=3"))
@@ -116,12 +116,27 @@ class AnimeJaNaiUnitTest {
         assertTrue(slot15.contains("chain_1_rife_factor_denominator=2"))
 
         // Slot 16: Deep Remaster 6K (24 fps) — TemporalFix s3 + APISR GAN -> V3.1 Sharp 6K
-        val slot16 = conf240.substringAfter("[slot_16]")
+        val slot16 = conf240.substringAfter("[slot_16]").substringBefore("[slot_17]")
         assertTrue(slot16.contains("profile_name=Deep Remaster 6K · 24 fps"))
         assertTrue(slot16.contains("chain_1_model_1_name=2x_APISR_RRDB_GAN_fp16"))
         assertTrue(slot16.contains("chain_1_model_2_name=2x_AnimeJaNai_HD_V3.1Sharp1_Balanced_SPANF3_b8f64_unshuffle_fp16"))
         assertTrue(slot16.contains("chain_1_temporal_fix_model=temporalfix_s3_v1_op18_fp16"))
         assertTrue(slot16.contains("chain_1_rife=no"))
+
+        val slot17 = conf240.substringAfter("[slot_17]")
+        fun restoration(slot: String) = slot.lines().filter {
+            it.isNotBlank() && !it.startsWith("profile_name=") && "_rife" !in it
+        }
+        assertEquals(restoration(slot16), restoration(slot17))
+        assertTrue(slot17.contains("native_span_precision=fp16"))
+        for (chain in 1..3) {
+            val prefix = "chain_${chain}_rife"
+            assertTrue(slot17.contains("$prefix=yes"))
+            assertTrue(slot17.contains("${prefix}_factor_numerator=2"))
+            assertTrue(slot17.contains("${prefix}_factor_denominator=1"))
+            assertTrue(slot17.contains("${prefix}_before_upscale=no"))
+            assertTrue(slot17.contains("${prefix}_scene_detect_enhanced=yes"))
+        }
     }
 
     @Test
@@ -174,13 +189,18 @@ class AnimeJaNaiUnitTest {
         assertEquals(AnimeJaNaiHdrToneMapper.SPLINE, AnimeJaNaiHdrToneMapper.fromWire("bt.2390"))
         assertEquals(AnimeJaNaiHdrToneMapper.BT_2446A, AnimeJaNaiHdrToneMapper.fromWire("bt.2446a"))
 
-        // Clean 6-preset shortcuts resolve cleanly to expected presets & slots
-        assertEquals(AnimeJaNaiLookPreset.EYE_CANDY_6K, AnimeJaNaiLookPreset.fromShortcut(1))
+        assertEquals(listOf(1, 2, 3, 4, 5, 6, 0), AnimeJaNaiLookPreset.featured.map { it.shortcutNumber })
+        for (preset in AnimeJaNaiLookPreset.entries) {
+            assertEquals(preset, AnimeJaNaiLookPreset.fromKey(preset.key))
+            assertEquals(preset.shaderStyle, AnimeJaNaiShaderStyle.fromWire(preset.shaderStyle.wireValue))
+            assertEquals(preset.colorLook, AnimeJaNaiColorLook.fromWire(preset.colorLook.wireValue))
+        }
+        assertEquals(AnimeJaNaiLookPreset.KAI_GLOW_6K, AnimeJaNaiLookPreset.fromShortcut(1))
         assertEquals(AnimeJaNaiLookPreset.DEEP_REMASTER_6K, AnimeJaNaiLookPreset.fromShortcut(2))
-        assertEquals(AnimeJaNaiLookPreset.EYE_CANDY_4K, AnimeJaNaiLookPreset.fromShortcut(3))
-        assertEquals(AnimeJaNaiLookPreset.CRISP_STUDIO, AnimeJaNaiLookPreset.fromShortcut(4))
+        assertEquals(AnimeJaNaiLookPreset.DEEP_NEUTRAL_6K, AnimeJaNaiLookPreset.fromShortcut(3))
+        assertEquals(AnimeJaNaiLookPreset.KAI_INK_6K, AnimeJaNaiLookPreset.fromShortcut(4))
         assertEquals(AnimeJaNaiLookPreset.REFERENCE, AnimeJaNaiLookPreset.fromShortcut(5))
-        assertEquals(AnimeJaNaiLookPreset.ARTCNN_SHADERS, AnimeJaNaiLookPreset.fromShortcut(6))
+        assertEquals(AnimeJaNaiLookPreset.KAI_HQ, AnimeJaNaiLookPreset.fromShortcut(6))
         assertEquals(16, defaultState.copy(aiEngine = AnimeJaNaiAiEngine.DEEP_REMASTER_6K, motionMode = AnimeJaNaiMotionMode.NATIVE_24).resolvedSlot())
 
         // Guardrail tests via repository (restore original state in finally so persisted prefs stay untouched)
@@ -194,7 +214,7 @@ class AnimeJaNaiUnitTest {
                     motionMode = AnimeJaNaiMotionMode.CINEMA_48,
                 )
             }
-            // Entering Deep Remaster 6K locks to 24 fps & slot 16; returning to Eye Candy 6K restores 48 fps
+            // Entering Deep Remaster 6K starts at 24 fps & slot 16; returning to Eye Candy 6K restores 48 fps
             AnimeJaNaiSettingsRepository.applyLookPreset(AnimeJaNaiLookPreset.DEEP_REMASTER_6K)
             assertEquals(AnimeJaNaiMotionMode.NATIVE_24, AnimeJaNaiSettingsRepository.state.value.motionMode)
             assertEquals(16, AnimeJaNaiSettingsRepository.state.value.resolvedSlot())
@@ -202,12 +222,27 @@ class AnimeJaNaiUnitTest {
             assertEquals(AnimeJaNaiMotionMode.CINEMA_48, AnimeJaNaiSettingsRepository.state.value.motionMode)
             assertEquals(14, AnimeJaNaiSettingsRepository.state.value.resolvedSlot())
 
-            // Explicitly selecting 48 fps while in Deep Remaster 6K steps smoothly to Eye Candy 6K
-            AnimeJaNaiSettingsRepository.applyLookPreset(AnimeJaNaiLookPreset.DEEP_REMASTER_6K)
-            AnimeJaNaiSettingsRepository.update { it.copy(motionMode = AnimeJaNaiMotionMode.CINEMA_48) }
-            assertEquals(AnimeJaNaiAiEngine.SUPERSAMPLE_6K, AnimeJaNaiSettingsRepository.state.value.aiEngine)
-            assertEquals(AnimeJaNaiShaderStyle.EYE_CANDY, AnimeJaNaiSettingsRepository.state.value.shaderStyle)
-            assertEquals(AnimeJaNaiMotionMode.CINEMA_48, AnimeJaNaiSettingsRepository.state.value.motionMode)
+            val repo = AnimeJaNaiSettingsRepository
+            repo.applyLookPreset(AnimeJaNaiLookPreset.DEEP_NEUTRAL_6K)
+            assertEquals(AnimeJaNaiColorLook.REFERENCE, repo.state.value.colorLook)
+            assertEquals(AnimeJaNaiShaderStyle.EYE_CANDY, repo.state.value.shaderStyle)
+            assertEquals(16, repo.state.value.resolvedSlot())
+            for (look in AnimeJaNaiLookPreset.featured.filter { it.aiEngine == AnimeJaNaiAiEngine.DEEP_REMASTER_6K }) {
+                repo.applyLookPreset(look)
+                repo.update { it.copy(motionMode = AnimeJaNaiMotionMode.CINEMA_48) }
+                assertEquals(look, repo.state.value.activeLookPreset)
+                assertEquals(17, repo.state.value.resolvedSlot())
+                repo.update { it.copy(motionMode = AnimeJaNaiMotionMode.SMOOTH_60) }
+                assertEquals(17, repo.state.value.resolvedSlot())
+                repo.update { it.copy(motionMode = AnimeJaNaiMotionMode.NATIVE_24) }
+                assertEquals(16, repo.state.value.resolvedSlot())
+            }
+            repo.applyLookPreset(AnimeJaNaiLookPreset.ORIGINAL)
+            assertEquals(0, repo.state.value.resolvedSlot())
+            repo.applyLookPreset(AnimeJaNaiLookPreset.KAI_HQ)
+            assertEquals(AnimeJaNaiAiEngine.OFF, repo.state.value.aiEngine)
+            assertEquals(AnimeJaNaiShaderStyle.KAI_HQ, repo.state.value.shaderStyle)
+            repo.applyLookPreset(AnimeJaNaiLookPreset.EYE_CANDY_6K)
 
             // Picking 120 fps while in Eye Candy 6K steps smoothly to Sharp 4K (Slot 8)
             AnimeJaNaiSettingsRepository.update { it.copy(motionMode = AnimeJaNaiMotionMode.ULTRA_120) }
@@ -316,6 +351,8 @@ class AnimeJaNaiUnitTest {
             "CfL_Prediction.glsl",
             "Nuvio_SculptDepth_4K.glsl",
             "Nuvio_CinemaGlow_4K.glsl",
+            "Nuvio_Kai_Glow.glsl",
+            "Nuvio_Darken_Clean_HQ.glsl",
             "Nuvio_OKLab_CinemaOLED_4K.glsl",
             "Nuvio_OKLab_VividOLED_4K.glsl",
             "Nuvio_SpecularHDR_OLED.glsl",

@@ -108,6 +108,7 @@ internal object AnimeJaNaiRuntimeProbe {
         "CfL_Prediction.glsl",
         "Nuvio_SculptDepth_4K.glsl",
         "Nuvio_CinemaGlow_4K.glsl",
+        "Nuvio_Kai_Glow.glsl",
         "Nuvio_OKLab_CinemaOLED_4K.glsl",
         "Nuvio_OKLab_VividOLED_4K.glsl",
         "Nuvio_SpecularHDR_OLED.glsl",

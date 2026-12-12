@@ -398,7 +398,7 @@ enum class TransferState {
     HdrBypass,
 };
 
-constexpr int kAnimeJaNaiMaxSlot = 16;
+constexpr int kAnimeJaNaiMaxSlot = 17;
 
 struct AnimeJaNaiSessionConfig {
     bool isAnimeJaNai = false;
@@ -570,7 +570,7 @@ int queryMonitorSdrWhiteNitsNative(HWND hwnd) {
 }
 
 bool isAnimeUpscaleSlotActive(int slot) {
-    return (slot >= 1 && slot <= 8) || (slot >= 12 && slot <= 16);
+    return (slot >= 1 && slot <= 8) || (slot >= 12 && slot <= kAnimeJaNaiMaxSlot);
 }
 
 COLORREF rgbIntToColorRef(jint rgb) {
@@ -2159,12 +2159,12 @@ private:
                                                             int presetIndex = (int)(virtualKey - '0');
                                                             static const char *kPresetNames[] = {
                                                                 "",
-                                                                "Eye Candy 6K",
+                                                                "Kai Glow 6K",
                                                                 "Deep Remaster 6K (24 fps)",
-                                                                "Eye Candy 4K",
-                                                                "Crisp Studio",
+                                                                "Deep Neutral 6K (24 fps)",
+                                                                "Kai Ink 6K",
                                                                 "Reference",
-                                                                "ArtCNN Shaders"
+                                                                "Kai HQ"
                                                             };
                                                             acceleratorSelf->showWebToast(std::string("Look: ") + kPresetNames[presetIndex]);
                                                             acceleratorSelf->sendPlayerStringEvent(
@@ -2704,33 +2704,38 @@ private:
         };
 
         // AnimeJaNai AI outputs full 4:4:4 chroma; only attach CfL_Prediction on non-AI 4:2:0 paths.
-        if (effChromaCleanup && !aiUpscalingActive) {
+        if (effChromaCleanup && !aiUpscalingActive && effShaderStyle != "KAI_HQ") {
             addNamed("CfL_Prediction.glsl");
         }
 
-        if (effShaderStyle == "ARTCNN" || effShaderStyle == "ANIME4K") {
-            // Modern ArtCNN neural GPU upscaler + triple multi-scale whisper-thinning + 4K sculpted depth & glow.
+        const bool kaiInk = effShaderStyle == "KAI_INK";
+        const bool kaiGlow = kaiInk || effShaderStyle == "KAI_GLOW";
+        const bool kaiHq = effShaderStyle == "KAI_HQ";
+        const bool artCnn = effShaderStyle == "ARTCNN" || effShaderStyle == "ANIME4K";
+        const bool eyeCandy = effShaderStyle == "EYE_CANDY" || effShaderStyle == "CLEAN_LINES";
+        const bool crisp = effShaderStyle == "CRISP_SILK" || effShaderStyle == "LINES_ONLY";
+        if (kaiHq) {
+            // Stremio Kai HQ runs from source, never on top of a neural upscale.
+            addNamed("nlmeans.glsl");
+            addNamed("Anime4K_Clamp_Highlights.glsl");
+            addNamed("Anime4K_Restore_CNN_VL.glsl");
+            addNamed("Anime4K_Upscale_CNN_x2_VL.glsl");
+            addNamed("Anime4K_Restore_CNN_M.glsl");
+            addNamed("Anime4K_AutoDownscalePre_x2.glsl");
+            addNamed("Anime4K_AutoDownscalePre_x4.glsl");
+            addNamed("Anime4K_Upscale_CNN_x2_M.glsl");
+        } else if (artCnn) {
             addNamed("ArtCNN_C4F32_DN.glsl");
-            addNamed("Anime4K_Thin_HQ.glsl");
-            addNamed("Anime4K_Thin_Fast.glsl");
-            addNamed("Anime4K_Thin_VeryFast.glsl");
-            addNamed("Nuvio_SculptDepth_4K.glsl");
-            addNamed("Nuvio_CinemaGlow_4K.glsl");
-        } else if (effShaderStyle == "EYE_CANDY" || effShaderStyle == "CLEAN_LINES") {
-            // Signature Nuvio Eye Candy stack: triple multi-scale whisper-thinning (at 6K/4K MAIN)
-            // + 4K output sculpted depth + clean selective optical glow (zero thick line darkening).
-            addNamed("Anime4K_Thin_HQ.glsl");
-            addNamed("Anime4K_Thin_Fast.glsl");
-            addNamed("Anime4K_Thin_VeryFast.glsl");
-            addNamed("Nuvio_SculptDepth_4K.glsl");
-            addNamed("Nuvio_CinemaGlow_4K.glsl");
-        } else if (effShaderStyle == "CRISP_SILK" || effShaderStyle == "LINES_ONLY") {
-            // Pure whisper-thin linework & sculpted depth with zero optical glow.
-            addNamed("Anime4K_Thin_HQ.glsl");
-            addNamed("Anime4K_Thin_Fast.glsl");
-            addNamed("Anime4K_Thin_VeryFast.glsl");
-            addNamed("Nuvio_SculptDepth_4K.glsl");
         }
+        if (kaiHq || kaiGlow || eyeCandy || artCnn || crisp) {
+            addNamed("Anime4K_Thin_HQ.glsl");
+            addNamed("Anime4K_Thin_Fast.glsl");
+            addNamed("Anime4K_Thin_VeryFast.glsl");
+        }
+        if (kaiInk) addNamed("Nuvio_Darken_Clean_HQ.glsl");
+        if (kaiGlow) addNamed("Nuvio_Kai_Glow.glsl");
+        if (eyeCandy || artCnn || crisp || kaiInk) addNamed("Nuvio_SculptDepth_4K.glsl");
+        if (eyeCandy || artCnn) addNamed("Nuvio_CinemaGlow_4K.glsl");
 
         // Perceptual OKLab 4K OLED mastering (protects skin tones, anchors true OLED blacks).
         if (effColorLook == "CINEMA" || effColorLook == "DEEP_CONTRAST") {
@@ -2786,7 +2791,9 @@ private:
         const bool effDeband = !pureRef && deband;
         const bool effGrain = !pureRef && allowShaders && grain;
         const bool effChroma = !pureRef && allowShaders && chromaCleanup;
-        const std::string effStyle = (!pureRef && allowShaders) ? shaderStyle : "NONE";
+        // Kai masks are defined in SDR space. An HDR override enables the AI only for these looks.
+        const bool styleAllowed = confirmedSdr || (allowShaders && shaderStyle.rfind("KAI_", 0) != 0);
+        const std::string effStyle = (!pureRef && styleAllowed) ? shaderStyle : "NONE";
         const std::string effColorLook = (!pureRef && confirmedSdr) ? colorLook : "REFERENCE";
         const bool effSpecularHdr = !pureRef && confirmedSdr && (sdrMode == "HDR_EXPANSION");
         std::vector<std::string> shaderPaths = (!pureRef && allowShaders)
@@ -2824,21 +2831,22 @@ private:
             if (!mpv) return;
 
             if (nextShaderSpec != lastAppliedShaderSpec) {
+                const bool kaiHq = effStyle == "KAI_HQ";
                 if (effDeband) {
                     setMpvPropertyStringCheckedLocked("deband", "yes");
                     setMpvPropertyStringCheckedLocked("deband-iterations", "2");
-                    setMpvPropertyStringCheckedLocked("deband-threshold", "42");
+                    setMpvPropertyStringCheckedLocked("deband-threshold", kaiHq ? "45" : "42");
                     setMpvPropertyStringCheckedLocked("deband-range", "16");
-                    setMpvPropertyStringCheckedLocked("deband-grain", "0");
+                    setMpvPropertyStringCheckedLocked("deband-grain", kaiHq && !effGrain ? "20" : "0");
                 } else {
                     setMpvPropertyStringCheckedLocked("deband", "no");
                 }
-                setMpvPropertyStringCheckedLocked("scale", "ewa_lanczossharp");
-                setMpvPropertyStringCheckedLocked("cscale", "spline36");
+                setMpvPropertyStringCheckedLocked("scale", kaiHq ? "ewa_lanczos" : "ewa_lanczossharp");
+                setMpvPropertyStringCheckedLocked("cscale", kaiHq ? "ewa_lanczos" : "spline36");
                 setMpvPropertyStringCheckedLocked("dscale", "ewa_lanczossharp");
                 setMpvPropertyStringCheckedLocked("correct-downscaling", "yes");
                 setMpvPropertyStringCheckedLocked("linear-downscaling", "no");
-                setMpvPropertyStringCheckedLocked("scale-blur", "0");
+                setMpvPropertyStringCheckedLocked("scale-blur", kaiHq ? "1.05" : "0");
                 setMpvPropertyStringCheckedLocked("scale-antiring", "0");
                 setMpvPropertyStringCheckedLocked("cscale-antiring", "0");
                 setMpvPropertyStringCheckedLocked("sigmoid-upscaling", "yes");
@@ -2918,10 +2926,12 @@ private:
 
                     // Perceptual OKLab shaders handle CINEMA and VIVID_OLED cleanly with zero RGB clipping.
                     // DEEP_CONTRAST layers a subtle deeper shadow curve on top of Cinema OLED.
-                    int contrastVal = 0;
-                    int brightnessVal = 0;
-                    int saturationVal = 0;
-                    int gammaVal = (!isHdrBoost && colorLook == "DEEP_CONTRAST") ? -4 : 0;
+                    const bool kai = colorLook == "KAI";
+                    const bool kaiSdr = kai && !isHdrBoost;
+                    int contrastVal = kaiSdr ? 2 : 0;
+                    int brightnessVal = kaiSdr ? -6 : 0;
+                    int saturationVal = kai ? 2 : 0;
+                    int gammaVal = isHdrBoost ? 0 : (kai ? 2 : (colorLook == "DEEP_CONTRAST" ? -4 : 0));
                     setMpvPropertyStringCheckedLocked("contrast", std::to_string(contrastVal).c_str());
                     setMpvPropertyStringCheckedLocked("brightness", std::to_string(brightnessVal).c_str());
                     setMpvPropertyStringCheckedLocked("saturation", std::to_string(saturationVal).c_str());

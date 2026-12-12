@@ -34,6 +34,7 @@ internal data class AnimeJaNaiWebLookPresetDto(
 @Serializable
 internal data class AnimeJaNaiWebStateDto(
     val runtimeReady: Boolean,
+    val fullDeepRemaster: Boolean,
     val missingItems: List<String>,
     val installPhase: String = "idle",
     val installMessage: String = "",
@@ -93,6 +94,7 @@ internal object AnimeJaNaiSessionCoordinator {
         }
         val dto = AnimeJaNaiWebStateDto(
             runtimeReady = runtimeStatus.ready,
+            fullDeepRemaster = runtimeStatus.hasApisrModel && runtimeStatus.hasTemporalFixS3,
             missingItems = runtimeStatus.missingItems,
             installPhase = installState.phase.wireValue,
             installMessage = installState.message,
@@ -108,7 +110,7 @@ internal object AnimeJaNaiSessionCoordinator {
             supportsNativeFp8 = runtimeStatus.gpuCapabilities.supportsNativeFp8,
             displayRefreshHz = runtimeStatus.displayRefreshHz,
             defaultSlot = settings.resolvedSlot(),
-            activeLookKey = settings.activeLookPreset?.key.orEmpty(),
+            activeLookKey = settings.activeLookPreset?.takeIf { it in AnimeJaNaiLookPreset.featured }?.key.orEmpty(),
             aiEngine = settings.aiEngine.wireValue,
             motionMode = settings.motionMode.wireValue,
             shaderStyle = settings.shaderStyle.wireValue,
@@ -131,7 +133,7 @@ internal object AnimeJaNaiSessionCoordinator {
                 displayRefreshHz = runtimeStatus.displayRefreshHz,
                 supportsNativeFp8 = runtimeStatus.gpuCapabilities.supportsNativeFp8,
             ).map { AnimeJaNaiWebPresetDto(it.slot, it.name, it.summary) },
-            lookPresets = AnimeJaNaiLookPreset.entries.map {
+            lookPresets = AnimeJaNaiLookPreset.featured.map {
                 AnimeJaNaiWebLookPresetDto(
                     key = it.key,
                     shortcutNumber = it.shortcutNumber,

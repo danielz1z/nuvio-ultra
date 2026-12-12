@@ -286,7 +286,7 @@ internal actual fun DesktopVideoEnhancementSettingsSection(isTablet: Boolean) {
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                AnimeJaNaiLookPreset.entries.forEach { preset ->
+                AnimeJaNaiLookPreset.featured.forEach { preset ->
                     DialogOption(
                         text = preset.nameLabel,
                         description = preset.summary,
@@ -305,7 +305,7 @@ internal actual fun DesktopVideoEnhancementSettingsSection(isTablet: Boolean) {
     if (showMotionDialog) {
         DialogSurface(onDismissRequest = { showMotionDialog = false }, title = "Motion Smoothness") {
             Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                AnimeJaNaiMotionMode.entries.forEach { mode ->
+                AnimeJaNaiMotionMode.entries.filter { it.supports(settings.aiEngine) }.forEach { mode ->
                     DialogOption(
                         text = mode.label,
                         description = mode.description,

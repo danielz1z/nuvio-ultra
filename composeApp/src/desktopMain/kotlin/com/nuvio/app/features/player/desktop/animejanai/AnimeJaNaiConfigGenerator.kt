@@ -256,19 +256,22 @@ internal object AnimeJaNaiConfigGenerator {
                 spanPrecision = fast6kPrecision,
             )
 
-            // Slot 16: Deep Remaster 6K (24 fps) — TemporalFix s3 -> 810p -> APISR GAN -> V3.1 Sharp 6K
-            appendDualStage6kSlot(
-                slot = ANIME_JANAI_DEEP_REMASTER_6K_SLOT,
-                profileName = "Deep Remaster 6K · 24 fps",
-                stage1Model = deepRemasterStage1,
-                stage2Model = AnimeJaNaiUpscaleModel.V3_1_SHARP.modelName,
-                temporalFix = deepRemasterTemporalFix,
-                rifeEnabled = false,
-                rifeNum = 1,
-                rifeDen = 1,
-                sdTwoStage = settings.sdTwoStageUpscale,
-                spanPrecision = "fp16",
-            )
+            // Share the full restoration path so 2× motion cannot substitute a faster model.
+            for (slot in listOf(ANIME_JANAI_DEEP_REMASTER_6K_SLOT, ANIME_JANAI_DEEP_REMASTER_6K_48_SLOT)) {
+                val doubleMotion = slot == ANIME_JANAI_DEEP_REMASTER_6K_48_SLOT
+                appendDualStage6kSlot(
+                    slot = slot,
+                    profileName = "Deep Remaster 6K · ${if (doubleMotion) 48 else 24} fps",
+                    stage1Model = deepRemasterStage1,
+                    stage2Model = AnimeJaNaiUpscaleModel.V3_1_SHARP.modelName,
+                    temporalFix = deepRemasterTemporalFix,
+                    rifeEnabled = doubleMotion,
+                    rifeNum = if (doubleMotion) 2 else 1,
+                    rifeDen = 1,
+                    sdTwoStage = settings.sdTwoStageUpscale,
+                    spanPrecision = "fp16",
+                )
+            }
         }
     }
 
